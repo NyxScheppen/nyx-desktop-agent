@@ -45,19 +45,22 @@
   },
   "creation": {
     "KNOWLEDGE_REF_CHARS": 80,
-    "CREATION_STYLES": [
-      "日记体",
-      "随笔",
-      "微型小说",
-      "散文诗",
-      "书信体",
-      "观察笔记"
-    ],
+    "forms": {
+      "diary": {"label": "日记体", "skill": "creation_diary"},
+      "essay": {"label": "随笔", "skill": "creation_essay"},
+      "micro_novel": {"label": "微型小说", "skill": "creation_micro_novel"},
+      "prose_poem": {"label": "散文诗", "skill": "creation_prose_poem"},
+      "letter": {"label": "书信体", "skill": "creation_letter"},
+      "observation": {"label": "观察笔记", "skill": "creation_observation"}
+    },
     "parameters": {
+      "plan_theme_max_chars": 400,
       "build_creation_system_voice_text": "[创作要求]\n依据当前内在文档中的表达倾向与审美理解写，让文字有你的情绪底色。遵循给定风格与此刻审美，可借鉴参考记忆，但绝不编造不存在的知识；当前屏幕灵感只作启发，勿照搬。按 JSON 输出 {title, content}。输出前在内部检查主题一致、事实有据、标题和正文非空，只给出最终 JSON。",
+      "build_creation_plan_system_text": "[创作规划要求]\n根据创作意图和当前内在文档，先确定一个具体、可完成的主题，并从给定形式中选择最合适的一项。主题应服务于这一次作品，不要扩写成长期欲望。只输出 JSON：{theme, form}。form 必须使用给定形式 ID。",
       "build_creation_context_refs_chars_or_items": 3
     },
     "templates": {
+      "build_creation_plan_context_text": "创作意图：{p0}\n可用形式：{p1}",
       "build_creation_context_text": "参考记忆（知识或旧作，可借鉴，勿编造）：\n{p0}",
       "build_creation_system_text": "[此刻心境]\n情感：{p0}（valence={p1:.2f}，arousal={p2:.2f}）\n精力：{p3:.0f}/100\n惦记：{p4}",
       "build_creation_system_text_2": "{p0}\n\n[当前内在文档]\n{p1}\n\n{p2}\n\n{p3}",
@@ -66,7 +69,10 @@
       "build_creation_context_text_4": "当前屏幕灵感：{p0}"
     },
     "copy": {
-      "build_creation_system_text": "无"
+      "build_creation_system_text": "无",
+      "invalid_form_text": "创作规划返回了未注册的形式：{p0}",
+      "invalid_plan_theme_text": "创作规划缺少有效主题",
+      "run_creation_plan_text": "创作规划"
     }
   },
   "facade": {

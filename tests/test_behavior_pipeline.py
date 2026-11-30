@@ -167,6 +167,7 @@ async def harness() -> AsyncGenerator[Harness, None]:
         {
             "discussion": Skill("discussion", "研究方法初版", ("deep_research",)),
             "conversation": Skill("conversation", "对话方法初版", ()),
+            "creation_essay": Skill("creation_essay", "随笔方法初版", ("file_io",)),
         }
     )
     behavior = BehaviorService(BehaviorStore(database), skills, bus, llm)
@@ -269,6 +270,7 @@ async def test_autonomous_activity_replay_from_clean_database(
         activities, h.bus, llm, Evaluator(), h.research.tools, desire, h.memory,
         get_state, get_observation, ActivityConfig(), config, "角色",
         can_observe=lambda: False,
+        skill_store=h.skills,
     )
     facade.research = h.research
     h.research.resume_activity = facade.resume_research_activity
@@ -294,6 +296,7 @@ async def test_autonomous_activity_replay_from_clean_database(
                 ),
             },
             "desire": {"description": "同一份词典里写三则条目", "count": 3},
+            "creation_plan": {"theme": "私人词典", "form": "essay"},
             "creation": {"title": "私人词典", "content": "一.等待\n二.沉默\n三.道别"},
         }
         if scenario == "wrong_branch" and output_type == "exploration_decide":

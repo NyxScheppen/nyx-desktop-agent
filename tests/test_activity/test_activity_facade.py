@@ -13,7 +13,6 @@ import nyx.activity.facade as activity_facade_module
 from nyx import db
 from nyx.activity import lifecycle as _activity_lifecycle
 from nyx.activity.facade import (
-    _CREATION_STYLES,
     ActivityFacade,
     _build_creation_context,
     _build_creation_system,
@@ -21,7 +20,6 @@ from nyx.activity.facade import (
     _goal_met,
     _parse_activity_result,
     _path_hash_suffix,
-    _pick_creation_style,
     _sanitize_filename,
     _schedule_block_id,
 )
@@ -180,6 +178,7 @@ class _FakeLlm:
         self.correlation_ids.append(correlation_id)
         content = {
             "reading": _READING_JSON,
+            "creation_plan": json.dumps({"theme": "读骑士小说", "form": "diary"}),
             "creation": _CREATION_JSON,
             "exploration_plan": _PLAN_JSON,
             "note": _NOTE_JSON,
@@ -551,6 +550,7 @@ async def _new_facade(
     async def get_state() -> CurrentState:
         return _mk_state(energy)
 
+    skills = SkillStore(database)
     facade = ActivityFacade(
         store,
         bus,
@@ -571,12 +571,13 @@ async def _new_facade(
         read_reader_book,
         get_reader_book,
         get_reader_progress,
+        skill_store=skills,
     )
-    skills = SkillStore(database)
     await skills.seed(
         {
             "discussion": Skill("discussion", "研究策略", ()),
             "conversation": Skill("conversation", "对话策略", ()),
+            "creation_diary": Skill("creation_diary", "日记写法", ("file_io",)),
         }
     )
     behavior = BehaviorService(BehaviorStore(database), skills, bus, facade._llm)
@@ -823,6 +824,7 @@ async def test_web_task_evidence_failure_replays_without_duplicate_memory() -> N
     async def get_state() -> CurrentState:
         return _mk_state(80.0)
 
+    skills = SkillStore(database)
     facade = ActivityFacade(
         store,
         bus,
@@ -836,6 +838,7 @@ async def test_web_task_evidence_failure_replays_without_duplicate_memory() -> N
         ActivityConfig(),
         ExplorationConfig(web_enabled=True),
         "测试人格",
+        skill_store=skills,
     )
     try:
         async with _running(bus):
@@ -900,6 +903,7 @@ async def test_web_task_checkpoint_failure_preserves_reading_evidence(
     async def get_state() -> CurrentState:
         return _mk_state(80.0)
 
+    skills = SkillStore(database)
     facade = ActivityFacade(
         store,
         bus,
@@ -913,6 +917,7 @@ async def test_web_task_checkpoint_failure_preserves_reading_evidence(
         ActivityConfig(),
         ExplorationConfig(web_enabled=True),
         "测试人格",
+        skill_store=skills,
     )
     try:
         async with _running(bus):
@@ -1420,7 +1425,7 @@ async def test_maybe_start_creation_activity(
         assert starts[0].source is Source.INTERNAL
         assert ends[0].content["desire_id"] == "d1"
         assert ends[0].content["energy_delta"] == -25
-        assert len(evaluator.evaluated) == 1
+        assert len(evaluator.evaluated) == 2
     finally:
         await database.conn.close()
 
@@ -1516,6 +1521,7 @@ async def test_creation_resume_uses_checkpoint_without_rewriting(
         assert result["title"] == "旧标题"
         assert result["content"] == "旧内容"
         assert result["path"] == "workspace/creations/旧标题.md"
+        assert result["skill_name"] is None
         assert llm.calls == []
         assert tools.calls == []
     finally:
@@ -2434,7 +2440,7 @@ async def test_resume_paused_creation_reruns(
         acts = await store.list_schedule(0.0)
         assert [a.id for a in acts] == ["p1"]      # 恢复同一记录，未新建
         assert acts[0].status is ActivityStatus.COMPLETED
-        assert len(evaluator.evaluated) == 1
+        assert len(evaluator.evaluated) == 2
     finally:
         await database.conn.close()
 
@@ -2527,10 +2533,6 @@ async def test_resume_skips_same_block_from_previous_local_day(
 # ---- 知识点提取 / 创作上下文 ----
 
 
-def test_pick_creation_style() -> None:
-    assert _pick_creation_style() in _CREATION_STYLES
-
-
 def _knowledge_mem(summary: str, content: str) -> Memory:
     return Memory(
         id=f"km-{summary}",
@@ -2574,7 +2576,7 @@ def test_build_creation_system() -> None:
     """创作 system prompt：canon 全文 + 此刻心境 + 创作声音指令都注入。"""
     state = _mk_state(70.0)
     state.active_desires = [_desire("d1", DesireType.CREATION, description="写点东西")]
-    sys = _build_creation_system("测试人格", state)
+    sys = _build_creation_system("测试人格", state, "测试写法")
     assert "测试人格" in sys
     assert "[此刻心境]" in sys
     assert state.emotion.value in sys
@@ -2618,7 +2620,8 @@ async def test_creation_activity_injects_context(
         async with _running(bus):
             await facade._maybe_start_activity()
             await _await_task(facade)
-        user = llm.user_contents[0]
+        assert llm.calls == ["creation_plan", "creation"]
+        user = llm.user_contents[1]
         assert memory.search_queries == ["读骑士小说"]
         assert "创作参考" in user
         assert "风格：" in user
@@ -2647,8 +2650,9 @@ async def test_creation_activity_injects_canon_system(
         async with _running(bus):
             await facade._maybe_start_activity()
             await _await_task(facade)
-        assert "测试人格全文" in llm.system_contents[0]
-        assert "[此刻心境]" in llm.system_contents[0]
+        assert "测试人格全文" in llm.system_contents[1]
+        assert "[此刻心境]" in llm.system_contents[1]
+        assert "日记写法" in llm.system_contents[1]
     finally:
         await database.conn.close()
 

@@ -348,6 +348,7 @@ async def _build_activity(ctx: PluginContext) -> Mapping[str, object]:
                 else None
             ),
             can_observe=partial(_observation_enabled, ctx),
+            skill_store=cast(SkillStore, ctx.get("skills")),
         )
     }
     result["activity"].research = cast(ResearchService, ctx.get("research"))
@@ -708,7 +709,7 @@ def default_plugins() -> tuple[_Plugin, ...]:
             "activity",
             _build_activity,
             ("activity", "activity_tools"),
-            ("tools", "desire", "memory", "evaluator", "research"),
+            ("tools", "desire", "memory", "evaluator", "research", "skills"),
             ("state_reader", "observation_reader", "observation_enabled", "reading"),
             tool_factory=_activity_tools,
             starter=_start_activity,

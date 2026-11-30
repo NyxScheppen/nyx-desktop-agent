@@ -1,8 +1,7 @@
 from nyx.activity.creation import (
-    CREATION_STYLES,
     build_creation_context,
     build_creation_system,
-    pick_creation_style,
+    parse_creation_plan,
 )
 from nyx.enums import (
     ActivityStatus,
@@ -85,8 +84,8 @@ def _memory() -> Memory:
     )
 
 
-def test_pick_creation_style_uses_known_style_pool() -> None:
-    assert pick_creation_style() in CREATION_STYLES
+def test_creation_plan_uses_registered_form() -> None:
+    assert parse_creation_plan({"theme": " 骑士团 ", "form": "diary"}) == ("骑士团", "diary")
 
 
 def test_build_creation_context_full() -> None:
@@ -113,7 +112,7 @@ def test_build_creation_context_empty() -> None:
 
 
 def test_build_creation_system_injects_state_and_voice() -> None:
-    sys = build_creation_system("测试人格", _state())
+    sys = build_creation_system("测试人格", _state(), "测试写法")
     assert "测试人格" in sys
     assert "[此刻心境]" in sys
     assert "neutral" in sys
@@ -126,7 +125,7 @@ def test_build_creation_system_injects_state_and_voice() -> None:
 
 
 def test_creation_uses_card_voice_instead_of_fixed_nyx_identity() -> None:
-    prompt = build_creation_system("你是 Alice，说话直接活泼。", _state())
+    prompt = build_creation_system("你是 Alice，说话直接活泼。", _state(), "测试写法")
     assert "Alice，说话直接活泼" in prompt
     assert "尼克斯" not in prompt
     assert "羞涩" not in prompt

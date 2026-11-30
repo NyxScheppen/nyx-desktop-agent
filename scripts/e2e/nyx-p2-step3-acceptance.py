@@ -14,6 +14,7 @@ sys.path.insert(0, str(Path.cwd()))
 from nyx import db
 from nyx.activity.facade import ActivityFacade
 from nyx.activity.store import ActivityStore
+from nyx.behavior.store import SkillStore
 from nyx.config import ActivityConfig, ExplorationConfig
 from nyx.enums import AssignedTaskStatus, AssignedTaskType
 from nyx.types import AssignedTask
@@ -34,7 +35,8 @@ def facade(database, memory, llm, fetch):
         raise AssertionError('unused dependency')
     return ActivityFacade(ActivityStore(database), memory._bus, llm, helper.Evaluator(), None, None,
                           memory, unused, unused, ActivityConfig(), ExplorationConfig(web_enabled=True),
-                          'acceptance', fetch_source=fetch)
+                          'acceptance', fetch_source=fetch,
+                          skill_store=SkillStore(database))
 
 
 async def large_source():

@@ -17,6 +17,7 @@ from nyx.activity.llm_result import parse_activity_result as _parse_activity_res
 from nyx.activity.observe import build_observation_summary
 from nyx.activity.starter import ActivityStarter, best_book_match, schedule_block_id
 from nyx.activity.store import ActivityStore
+from nyx.behavior.store import SkillStore, skill_snapshot
 from nyx.config import ActivityConfig, ExplorationConfig
 from nyx.desire.facade import DesireFacade
 from nyx.enums import (
@@ -47,11 +48,12 @@ from nyx.types import (
     ShortTermDesire,
 )
 
-_CREATION_STYLES = _creation.CREATION_STYLES
+_creation_form = _creation.creation_form
+_build_creation_plan_context = _creation.build_creation_plan_context
+_build_creation_plan_system = _creation.build_creation_plan_system
 _build_creation_context = _creation.build_creation_context
 _build_creation_system = _creation.build_creation_system
-_creation_subject = _creation.creation_subject
-_pick_creation_style = _creation.pick_creation_style
+_parse_creation_plan = _creation.parse_creation_plan
 _creation_output_path = _activity_paths.creation_output_path
 _correlation_id = _activity_lifecycle.correlation_id
 _goal_met = _activity_lifecycle.goal_met
@@ -79,6 +81,12 @@ def _creation_checkpoint(activity: Activity) -> dict[str, Any]:
         checkpoint = {}
     return {
         "style": checkpoint.get("style"),
+        "theme": checkpoint.get("theme"),
+        "form": checkpoint.get("form"),
+        "form_label": checkpoint.get("form_label"),
+        "skill_name": checkpoint.get("skill_name"),
+        "skill_version": checkpoint.get("skill_version"),
+        "skill_snapshot_raw": checkpoint.get("skill_snapshot_raw"),
         "llm_done": bool(checkpoint.get("llm_done")),
         "title": checkpoint.get("title"),
         "content": checkpoint.get("content"),
@@ -122,6 +130,7 @@ class ActivityFacade:
         *,
         fetch_source: Callable[..., Awaitable[dict[str, Any]]] | None = None,
         can_observe: Callable[[], bool] | None = None,
+        skill_store: SkillStore,
     ) -> None:
         self._store = store
         self._bus = bus
@@ -133,6 +142,7 @@ class ActivityFacade:
         self._get_state = get_state
         self._get_observation = get_observation
         self._can_observe = can_observe
+        self._skill_store = skill_store
         self._config = config
         self._canon = canon
         self._read_reader_book = read_reader_book
@@ -772,12 +782,40 @@ class ActivityFacade:
 
     async def _run_creation(self, activity: Activity) -> dict[str, Any]:
         checkpoint = _creation_checkpoint(activity)
-        if not checkpoint.get("style"):
-            checkpoint["style"] = _pick_creation_style()
+        if not checkpoint["llm_done"]:
+            if not checkpoint.get("theme") or not checkpoint.get("form"):
+                state = await self._get_state()
+                plan = await self._run_llm_activity(
+                    activity,
+                    "creation_plan",
+                    extra_context=_build_creation_plan_context(activity),
+                    context_label=policy(
+                        "activity", "creation.copy.run_creation_plan_text", str
+                    ),
+                    system=_build_creation_plan_system(self._canon, state),
+                )
+                theme, form_id = _parse_creation_plan(plan)
+                checkpoint.update(
+                    theme=theme,
+                    form=form_id,
+                    form_label=_creation_form(form_id)["label"],
+                )
+                await self._save_creation_checkpoint(activity, checkpoint)
+            theme = str(checkpoint["theme"])
+            form = _creation_form(str(checkpoint["form"]))
+            skill = await self._skill_store.for_execution(
+                activity.id,
+                form["skill"],
+                theme,
+                {"canon": self._canon},
+            )
+            checkpoint.update(
+                skill_name=skill.name,
+                skill_version=skill.version,
+                skill_snapshot_raw=skill_snapshot(skill),
+            )
             await self._save_creation_checkpoint(activity, checkpoint)
-        if not bool(checkpoint.get("llm_done")):
-            subject = _creation_subject(activity)
-            recalled = await self._memory.search(subject) if subject else []
+            recalled = await self._memory.search(theme)
             references = [
                 memory
                 for memory in recalled
@@ -816,9 +854,17 @@ class ActivityFacade:
             obs = await self._get_observation()
             state = await self._get_state()
             context = _build_creation_context(
-                activity, str(checkpoint["style"]), references, obs
+                activity,
+                str(checkpoint["form_label"]),
+                references,
+                obs,
+                topic=theme,
             )
-            system = _build_creation_system(self._canon, state)
+            system = _build_creation_system(
+                self._canon,
+                state,
+                skill.system_fragment,
+            )
             result = await self._run_llm_activity(
                 activity,
                 "creation",
@@ -858,6 +904,11 @@ class ActivityFacade:
             "title": title,
             "content": content,
             "path": path_value,
+            "theme": checkpoint.get("theme"),
+            "form": checkpoint.get("form"),
+            "form_label": checkpoint.get("form_label"),
+            "skill_name": checkpoint.get("skill_name"),
+            "skill_version": checkpoint.get("skill_version"),
             "tools": [
                 {
                     "name": "file_io",

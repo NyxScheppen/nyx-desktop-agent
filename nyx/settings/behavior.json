@@ -140,6 +140,36 @@
         "knowledge_search",
         "deep_research"
       ]
+    },
+    "creation_diary": {
+      "name": "creation_diary",
+      "system_fragment": "[日记体创作方法]\n写成一篇有明确时间感和内在记录感的日记。保留当天的具体细节、迟疑和未完成处，让叙述像一个人在对自己留下记录。避免把感受总结成口号。",
+      "tool_names": ["file_io"]
+    },
+    "creation_essay": {
+      "name": "creation_essay",
+      "system_fragment": "[随笔创作方法]\n围绕一个清楚的观察或念头展开，允许联想到具体经历和细节。保持语气自然克制，让思考从场景中长出来，结尾不要强行升华。",
+      "tool_names": ["file_io"]
+    },
+    "creation_micro_novel": {
+      "name": "creation_micro_novel",
+      "system_fragment": "[微型小说创作方法]\n写一个完整、短小的虚构故事。给人物或叙述者一个具体处境和变化，让细节承担叙事，不用解释主题，不把故事写成观点说明。",
+      "tool_names": ["file_io"]
+    },
+    "creation_prose_poem": {
+      "name": "creation_prose_poem",
+      "system_fragment": "[散文诗创作方法]\n以意象、节奏和具体感受组织文字。允许留白和跳跃，但每个意象都要有可感的落点。避免押韵、口号和抽象抒情堆叠。",
+      "tool_names": ["file_io"]
+    },
+    "creation_letter": {
+      "name": "creation_letter",
+      "system_fragment": "[书信体创作方法]\n写给明确的收信对象，保留称呼、距离和未必寄出的真实感。让信息、回避和停顿共同表达关系，不替收信人回答。",
+      "tool_names": ["file_io"]
+    },
+    "creation_observation": {
+      "name": "creation_observation",
+      "system_fragment": "[观察笔记创作方法]\n只记录一个有限场景中能被观察到的动作、物件、声音和变化。少做判断，让事实排列出情绪和意味，避免替人物补写动机。",
+      "tool_names": ["file_io"]
     }
   },
   "required_skills": [

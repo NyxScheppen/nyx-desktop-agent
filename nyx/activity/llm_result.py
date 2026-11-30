@@ -7,7 +7,8 @@ from nyx.policy import policy
 def parse_activity_result(raw: str, output_type: str) -> dict[str, Any]:
     """解析 LLM 活动结果并做最小结构校验。
 
-    reading 需 {book, note}；creation 需 {title, content}。
+    reading 需 {book, note}；creation 需 {title, content}；
+    creation_plan 需 {theme, form}。
     缺键或顶层非对象时 fail-fast，避免活动完成后沉淀错误结构。
     """
     data: Any = json.loads(raw)
@@ -22,6 +23,8 @@ def parse_activity_result(raw: str, output_type: str) -> dict[str, Any]:
         required = ("book", "note")
     elif output_type == "creation":
         required = ("title", "content")
+    elif output_type == "creation_plan":
+        required = ("theme", "form")
     else:
         raise ValueError(
             policy(

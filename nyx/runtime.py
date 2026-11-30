@@ -19,6 +19,7 @@ from nyx.enums import (
 )
 from nyx.events.bus import EventAdmissionBusyError
 from nyx.events.event import internal_event
+from nyx.expression.facade import ExpressionFacade
 from nyx.expression.mutter import should_initiate_chat
 from nyx.initiative import Initiative, ScheduledInteraction, Topic, scheduled_topic
 from nyx.policy import policy
@@ -53,12 +54,25 @@ def root_event(
 
 
 async def on_user_message(app: Any, event: Event) -> None:
-    """Interrupt a running activity, then hand the message to expression."""
+    """Keep foreground and deferred generation serialized per role."""
+    expression = getattr(app, "expression", None)
+    if isinstance(expression, ExpressionFacade):
+        async with expression.user_reply_lock:
+            await _handle_user_message(app, event)
+    else:
+        await _handle_user_message(app, event)
+
+
+async def _handle_user_message(app: Any, event: Event) -> None:
     previous = await app.bus.list_events(correlation_id=event.correlation_id)
     if any(item.type in (EventType.SPEAK, EventType.ASK) for item in previous):
         await app.expression._archive_user_reply(event.id)
         return
     await app.record_user_online(event.timestamp)
+    expression = getattr(app, "expression", None)
+    if isinstance(expression, ExpressionFacade):
+        if await expression.record_without_reply(event):
+            return
     current = await app.activity.get_current()
     interrupted = (
         current
@@ -138,6 +152,11 @@ async def on_user_message(app: Any, event: Event) -> None:
             )
 
 
+async def on_deferred_reply(app: Any, event: Event) -> None:
+    """Deliver a durable decision to return to a previously recorded input."""
+    await app.expression.resume_deferred_reply(event)
+
+
 async def on_schedule_block_start(app: Any, event: Event) -> None:
     """Consume a schedule tick for the activity subsystem."""
     _require_tick(event, TickType.SCHEDULE_BLOCK_START)
@@ -153,10 +172,13 @@ async def on_desire_eval(app: Any, event: Event) -> None:
         await app.desire.evaluate(state.energy, event_id=event.id)
         return
     topic = await service.candidate(time.time())
+    evidence = await service.topic_evidence(topic) if topic is not None else None
+    topic_ref = topic.encode() if topic is not None and evidence is not None else None
     created = await app.desire.evaluate(
         state.energy,
         event_id=event.id,
-        initiative_ref=topic.encode() if topic else None,
+        initiative_ref=topic_ref,
+        initiative_evidence=evidence,
     )
     if topic is not None:
         stage = (
@@ -353,8 +375,15 @@ async def check_initiate_chat(app: Any) -> None:
         async with service.expression_lock:
             if await service.due(time.time()):
                 await _process_scheduled(app, service)
-            if not await _check_plan_nudge(app, service):
-                await _check_desire_chat(app, service)
+            if await _check_plan_nudge(app, service):
+                return
+            expression = getattr(app, "expression", None)
+            if (
+                isinstance(expression, ExpressionFacade)
+                and await expression.reconsider_deferred_reply(service)
+            ):
+                return
+            await _check_desire_chat(app, service)
     else:
         await _check_desire_chat(app, None)
 

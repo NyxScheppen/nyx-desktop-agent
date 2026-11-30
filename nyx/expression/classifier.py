@@ -175,14 +175,8 @@ def has_calendar_intent(message: str) -> bool:
     return bool(pattern.search(message))
 
 
-def classify_channel(
-    message: str,
-    state: CurrentState,
-    now: float,
-    last_slow_at: float,
-    threshold: float,
-) -> ContextMode:
-    """判定快/慢通道：slow_score ≥ threshold → 慢，否则快。"""
+def has_explicit_tool_intent(message: str) -> bool:
+    """识别需要直接进入现有处理流程的工具请求。"""
     explicit_task = any(
         word in message
         for word in policy(
@@ -205,9 +199,23 @@ def classify_channel(
             "expression", "classifier.copy.classify_channel_words_2", tuple[str, ...]
         )
     )
-    if explicit_task or policy(
-        "initiative", "patterns.tool_intent", re.Pattern[str]
-    ).search(message) or has_calendar_intent(message):
+    return (
+        explicit_task
+        or policy("initiative", "patterns.tool_intent", re.Pattern[str]).search(message)
+        is not None
+        or has_calendar_intent(message)
+    )
+
+
+def classify_channel(
+    message: str,
+    state: CurrentState,
+    now: float,
+    last_slow_at: float,
+    threshold: float,
+) -> ContextMode:
+    """判定快/慢通道：slow_score ≥ threshold → 慢，否则快。"""
+    if has_explicit_tool_intent(message):
         return ContextMode.SLOW
     return (
         ContextMode.SLOW

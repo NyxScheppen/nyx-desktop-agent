@@ -2,11 +2,27 @@
 
 import json
 import time
+from collections.abc import Mapping
 
 from nyx.db import Database
-from nyx.enums import EventType, Source
+from nyx.enums import EventType, InteractionKind, Source
 from nyx.policy import policy
 from nyx.types import Event
+
+
+def initiative_attempt_id(
+    event_type: EventType | str, content: Mapping[str, object]
+) -> str | None:
+    attempt = content.get("attempt_id")
+    if isinstance(attempt, str) and (
+        event_type == EventType.INITIATE_CHAT
+        or (
+            event_type in (EventType.SPEAK, EventType.ASK)
+            and content.get("kind") == InteractionKind.INITIATE_CHAT.value
+        )
+    ):
+        return attempt
+    return None
 
 
 class TransportOutbox:
@@ -146,11 +162,7 @@ class TransportOutbox:
         matches: list[str | None] = []
         for row in rows:
             content = json.loads(row["content"])
-            attempt_id = content.get("attempt_id")
-            initiative = (
-                attempt_id if row["type"] == EventType.INITIATE_CHAT.value
-                and isinstance(attempt_id, str) else None
-            )
+            initiative = initiative_attempt_id(row["type"], content)
             if row["transport_message_id"] == message_id:
                 matches.append(initiative)
             elif (

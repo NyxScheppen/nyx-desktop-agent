@@ -1,9 +1,10 @@
 """Main-conversation tools for personal calendar events."""
 
+import math
 import time
+from bisect import bisect_right
 from collections.abc import Awaitable, Callable
-from datetime import date, datetime, timedelta
-from datetime import time as day_time
+from datetime import date
 from typing import Any
 
 from pydantic import ValidationError
@@ -11,9 +12,8 @@ from pydantic import ValidationError
 from nyx.behavior.context import tool_execution_id
 from nyx.enums import EventType
 from nyx.initiative import Initiative
-from nyx.planning import CalendarEventInput, PersonalPlan
-from nyx.policy import policy
-from nyx.timezone import USER_TIMEZONE
+from nyx.planning import CalendarEventInput, PersonalPlan, calendar_day_bounds
+from nyx.policy import PolicyError, policy
 from nyx.tools.tool_call_store import ToolCallStore
 from nyx.types import Tool
 
@@ -22,40 +22,59 @@ def _day_bounds(day: str) -> tuple[float, float]:
     try:
         value = date.fromisoformat(day)
         if value.isoformat() == day:
-            start = datetime.combine(value, day_time.min, USER_TIMEZONE)
-            return start.timestamp(), (start + timedelta(days=1)).timestamp()
+            return calendar_day_bounds(value)
     except (ValueError, OverflowError, OSError):
         pass
     raise ValueError(policy("initiative", "calendar_tools.invalid_day", str))
 
 
-def _overlaps(item: PersonalPlan, start: float, end: float) -> bool:
-    return (
-        item.start_at is not None and item.end_at is not None
-        and item.start_at < end and item.end_at > start
-    )
-
-
 def build_calendar_tools(service: Initiative) -> list[Tool]:
     receipts = ToolCallStore(service.db)
+    page_size = policy("initiative", "calendar_tools.page_size", int)
+    if page_size <= 0:
+        raise PolicyError("initiative:calendar_tools.page_size must be positive")
 
     async def list_events(
-        day: str | None = None, title: str | None = None,
+        day: str | None = None, title: str | None = None, *,
+        after_start: float | None = None, after_id: str | None = None,
     ) -> dict[str, object]:
+        if (after_start is None) != (after_id is None) or (
+            after_start is not None and not math.isfinite(after_start)
+        ):
+            raise ValueError(policy("initiative", "calendar_tools.invalid_cursor", str))
         items = await service.plans.list(events_only=True)
         if day is not None:
             bounds = _day_bounds(day)
-            items = [item for item in items if _overlaps(item, *bounds)]
+            items = [item for item in items if item.overlaps(*bounds)]
         if title is not None:
             needle = title.strip().casefold()
             items = [item for item in items if needle in item.title.casefold()]
-        limit = policy("initiative", "calendar_tools.lookup_limit", int)
+        offset = 0
+        if after_start is not None and after_id is not None:
+            # Earlier rows can be added or removed while the user reads a page.
+            offset = bisect_right(
+                items, (after_start, after_id),
+                key=lambda item: (
+                    item.start_at if item.start_at is not None else math.inf, item.id,
+                ),
+            )
+        page = items[offset:offset + page_size]
+        cursor = (
+            {"after_start": page[-1].start_at, "after_id": page[-1].id}
+            if page else None
+        )
         result: dict[str, object] = {
-            "events": [item.result() for item in items[:limit]],
             "match_count": len(items),
+            "offset": offset,
+            "cursor": cursor,
+            "events": [item.result() for item in page],
         }
-        if not items:
-            result["detail"] = policy("initiative", "calendar_tools.empty", str)
+        if not page:
+            result["detail"] = (
+                policy("initiative", "calendar_tools.empty_page", str)
+                if after_id is not None
+                else policy("initiative", "calendar_tools.empty", str)
+            )
         return result
 
     async def write(

@@ -35,6 +35,8 @@ def goal_met(goal: dict[str, Any] | None, result: dict[str, Any]) -> bool:
         return bool(result.get("title") and result.get("content"))
     if action == "observe":
         return bool(result.get("presence"))
+    if action == "rest":
+        return bool(result.get("rested"))
     return False
 
 

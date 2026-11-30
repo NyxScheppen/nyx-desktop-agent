@@ -20,7 +20,7 @@ from nyx.config import ConfigError
 from nyx.db import DatabaseLockTimeout
 from nyx.enums import EventType, Source
 from nyx.policy import policy
-from nyx.transports.outbox import TransportOutbox
+from nyx.transports.outbox import TransportOutbox, initiative_attempt_id
 from nyx.types import Event
 
 if TYPE_CHECKING:
@@ -333,9 +333,9 @@ class OneBotAdapter:
                 )
                 raise
             self._confirmed_event_id = event.id
-            attempt_id = event.content.get("attempt_id")
-            if event.type is EventType.INITIATE_CHAT and isinstance(attempt_id, str):
-                self._confirmed_attempt_id = attempt_id
+            self._confirmed_attempt_id = initiative_attempt_id(
+                event.type, event.content
+            )
             await self._confirm_sent()
 
     async def _session(self) -> None:

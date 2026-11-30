@@ -9,6 +9,7 @@ import asyncio
 import json
 import logging
 import random
+import re
 import time
 from collections import OrderedDict, deque
 from collections.abc import Awaitable, Callable, Mapping
@@ -27,10 +28,12 @@ from nyx.config import ExpressionConfig
 from nyx.desire.facade import DesireFacade
 from nyx.enums import (
     ContextMode,
+    DesireStatus,
     EventType,
     InteractionKind,
     InteractionStatus,
     MemoryKind,
+    Source,
 )
 from nyx.eval.evaluator import Evaluator
 from nyx.events.bus import EventBus
@@ -44,6 +47,8 @@ from nyx.expression.branches import (
 from nyx.expression.classifier import (
     classify_user_intent,
     derive_request_text,
+    has_calendar_intent,
+    has_explicit_tool_intent,
     should_load_discussion,
 )
 from nyx.expression.mutter import (
@@ -75,10 +80,11 @@ from nyx.initiative import (
 )
 from nyx.inner_life.facade import InnerLifeFacade
 from nyx.llm.client import InitiationSkipped, LlmClient
+from nyx.llm.validation import validated
 from nyx.memory.facade import MemoryFacade
 from nyx.memory.retrieval import EmbedFn, cosine
 from nyx.planning import PLAN_NUDGE_ORIGIN, PlanNudge
-from nyx.policy import policy
+from nyx.policy import PolicyError, policy
 from nyx.tools.registry import ToolRegistry
 from nyx.types import (
     Activity,
@@ -96,10 +102,12 @@ from nyx.types import (
 )
 
 _LOGGER = logging.getLogger(__name__)
+ReplyDecision = Literal["reply", "recorded", "deferred"]
 _RESTORABLE_HISTORY_EVENTS = (
     EventType.USER_MESSAGE,
     EventType.SPEAK,
     EventType.ASK,
+    EventType.REPLY_DISPOSITION,
     EventType.INITIATE_CHAT,
     EventType.READING_QUESTION,
     EventType.READING_ASSOCIATION,
@@ -161,6 +169,8 @@ class ExpressionFacade:
         self._skill_store = skill_store
         self._checkpointer = checkpointer or InMemorySaver()
         self._history: deque[Message] = deque(maxlen=config.max_context_len)
+        self.user_reply_lock = asyncio.Lock()
+        self._deferred_cursor = 0
         self._history_restored = False
         self._last_slow_at = 0.0
         # 待用户回应状态：问句（wait_user）与搭话（被忽略回灌）各一组。
@@ -168,8 +178,6 @@ class ExpressionFacade:
         self._ask_text = ""
         self._ask_at = 0.0
         self._ask_cid: str | None = None
-        self._pending_chat_desire_id: str | None = None
-        self._chat_at = 0.0
         # 近期说过的碎碎念（去重：同一句不连发）
         self._mutter_seen: deque[str] = deque(
             maxlen=policy("expression", "facade.parameters.init___maxlen", int)
@@ -191,6 +199,7 @@ class ExpressionFacade:
                 finalize_user_reply=self._finalize_user_reply,
                 archive_user_reply=self._archive_user_reply,
                 has_pending_reply_inputs=self._has_pending_reply_inputs,
+                previous_calendar_page=self._previous_calendar_page,
                 checkpointer=self._checkpointer,
                 book_title=book_title,
             )
@@ -247,6 +256,10 @@ class ExpressionFacade:
                 or (
                     event.content.get("reply_to") is not None
                     and event.content["reply_to"] != answered_attempt_id
+                    and (
+                        answered_attempt_id is None
+                        or event.content["reply_to"] != root.content.get("reply_to")
+                    )
                 )
                 or len(inputs) + len(accepted)
                 >= policy(
@@ -356,6 +369,198 @@ class ExpressionFacade:
             "reading_context": reading,
         }
 
+    async def _reply_decision(
+        self, event: Event, state: CurrentState, *, reconsider: bool,
+    ) -> ReplyDecision:
+        prompt = (
+            policy("expression", "reply_disposition.reconsider_prompt", str)
+            if reconsider else
+            policy("expression", "reply_disposition.initial_prompt", str)
+        )
+        invalid_output = policy("expression", "reply_disposition.invalid_output", str)
+        user = json.dumps(
+            {
+                "reconsider": reconsider,
+                "energy": state.energy,
+                "emotion": state.emotion.value,
+                "activity": state.current_activity,
+                "sent_at": format_prompt_time(event.timestamp),
+                "now": format_prompt_time(time.time()),
+                "message": event.content["message"],
+                "conversation": [
+                    {"role": item.role, "text": item.content}
+                    for item in self._history if item.event_id != event.id
+                ],
+            },
+            ensure_ascii=False,
+        )
+
+        async def produce(error: str | None) -> ReplyDecision:
+            output = await self._llm.complete(
+                [
+                    {"role": "system", "content": f"{self._canon}\n\n{prompt}"},
+                    {"role": "user", "content": f"{user}\n{error}" if error else user},
+                ],
+                module="expression",
+                output_type="reply_disposition",
+                correlation_id=event.id,
+                json_mode=True,
+            )
+            await self._evaluator.evaluate(output)
+            data: object = json.loads(output.content)
+            if isinstance(data, dict):
+                decision = cast(dict[str, object], data).get("decision")
+                if decision in ("reply", "recorded", "deferred"):
+                    return decision
+            raise ValueError(invalid_output)
+
+        return await validated(produce)
+
+    async def _commit_reply_disposition(
+        self, event: Event, decision: Literal["recorded", "deferred"],
+    ) -> None:
+        await self._bus.publish(Event(
+            id=f"{event.id}:reply-disposition:{decision}",
+            timestamp=time.time(),
+            source=Source.INTERNAL,
+            type=EventType.REPLY_DISPOSITION,
+            content={"decision": decision},
+            correlation_id=event.id,
+        ))
+
+    async def record_without_reply(self, event: Event) -> bool:
+        """Recover or create a decision that ends the current reply wait."""
+        for decision in ("recorded", "deferred"):
+            if await self._bus.get_event(f"{event.id}:reply-disposition:{decision}"):
+                await self._archive_recorded_user(event)
+                return True
+        text = event.content["message"]
+        discussion = event.content.get("discussion")
+        if (
+            event.content.get("reply_to") is not None
+            or event.content.get("annotation") is not None
+            or (
+                self._interaction_store is not None
+                and "quote_message_id" not in event.content
+                and await self._interaction_store.has_open_initiative()
+            )
+            or discussion is True
+            or (discussion is None and should_load_discussion(text))
+            or has_explicit_tool_intent(text)
+            or policy(
+                "initiative", "calendar_tools.paging_followup", re.Pattern[str]
+            ).fullmatch(text)
+            or (
+                policy("initiative", "calendar_tools.followup", re.Pattern[str])
+                .search(text)
+                and has_calendar_intent(next(
+                    (item.content for item in reversed(self._history)
+                     if item.role == "user"),
+                    "",
+                ))
+            )
+            or await self._checkpointer.aget_tuple(
+                {"configurable": {"thread_id": event.id}}
+            ) is not None
+        ):
+            return False
+        fallback = policy(
+            "expression", "reply_disposition.initial_failure_decision", str
+        )
+        if fallback not in ("reply", "recorded", "deferred"):
+            raise PolicyError("expression.reply_disposition.initial_failure_decision")
+        state = await self._inner_life.get_state()
+        try:
+            decision = await self._reply_decision(event, state, reconsider=False)
+        except PolicyError:
+            raise
+        except Exception:
+            _LOGGER.warning(
+                policy("expression", "reply_disposition.initial_failure_log", str),
+                event.id,
+                exc_info=True,
+            )
+            decision = fallback
+        if decision == "reply":
+            return False
+        await self._commit_reply_disposition(event, decision)
+        await self._archive_recorded_user(event)
+        return True
+
+    async def reconsider_deferred_reply(self, service: Initiative) -> bool:
+        """Revisit one saved message and durably admit generation if chosen."""
+        if (
+            not self._llm.can_initiate()
+            or self.user_reply_lock.locked()
+            or await service.busy()
+            or await self.pending_questions()
+        ):
+            return False
+        state = await self._inner_life.get_state()
+        if state.energy < policy(
+            "expression", "reply_disposition.reconsider_min_energy", float
+        ):
+            return False
+        async with service.db.lock:
+            cursor = await service.db.conn.execute(
+                "SELECT deferred.event_seq, original.id "
+                "FROM event_log deferred JOIN event_log original "
+                "ON original.id=deferred.correlation_id "
+                "JOIN event_delivery delivery ON delivery.event_id=original.id "
+                "AND delivery.consumer_id='expression.user_message' "
+                "WHERE deferred.type='reply_disposition' "
+                "AND deferred.id=original.id || ':reply-disposition:deferred' "
+                "AND delivery.status='succeeded' "
+                "AND NOT EXISTS (SELECT 1 FROM event_log closed "
+                "WHERE closed.id IN (original.id || ':reply-disposition:recorded', "
+                "original.id || ':deferred-reply-ready')) "
+                "ORDER BY CASE WHEN deferred.event_seq > ? THEN 0 ELSE 1 END, "
+                "deferred.event_seq LIMIT 1",
+                (self._deferred_cursor,),
+            )
+            row = await cursor.fetchone()
+        if row is None:
+            return False
+        self._deferred_cursor = int(row["event_seq"])
+        event = await self._bus.get_event(row["id"])
+        if event is None:
+            return False
+        history = tuple(self._history)
+        decision = await self._reply_decision(event, state, reconsider=True)
+        async with self.user_reply_lock:
+            if (
+                not self._llm.can_initiate()
+                or tuple(self._history) != history
+                or await service.busy()
+                or await self.pending_questions()
+            ):
+                return False
+            if decision == "recorded":
+                await self._commit_reply_disposition(event, decision)
+            if decision != "reply":
+                return False
+            await self._bus.publish(Event(
+                id=f"{event.id}:deferred-reply-ready",
+                timestamp=time.time(),
+                source=Source.INTERNAL,
+                type=EventType.DEFERRED_REPLY_READY,
+                content={},
+                correlation_id=event.id,
+            ))
+        return True
+
+    async def resume_deferred_reply(self, event: Event) -> None:
+        async with self.user_reply_lock:
+            original = await self._bus.get_event(event.correlation_id)
+            if original is None or original.type is not EventType.USER_MESSAGE:
+                raise ValueError(
+                    policy("expression", "reply_disposition.missing_original", str)
+                )
+            if await self._terminal_user_reply(original.id) is not None:
+                await self._archive_user_reply(original.id)
+                return
+            await self.reply(original.content["message"], original.id, deferred=True)
+
     async def _terminal_user_reply(self, root_event_id: str) -> Event | None:
         events = await self._bus.list_events(correlation_id=root_event_id)
         return next(
@@ -454,16 +659,105 @@ class ExpressionFacade:
         )
         return output.content
 
+    async def _initiative_history(
+        self, attempt: InteractionAttempt
+    ) -> tuple[InteractionAttempt, list[dict[str, str | list[str]]]]:
+        """Follow committed continuations back to the opening."""
+        store = self._interaction_store
+        assert store is not None
+        turns: list[dict[str, str | list[str]]] = []
+        while terminal := await self._terminal_user_reply(attempt.correlation_id):
+            previous_id = terminal.content.get("answered_initiative_id")
+            if not isinstance(previous_id, str):
+                break
+            previous = await store.get(previous_id)
+            if previous is None or previous.source_id != attempt.source_id:
+                break
+            inputs = await self._covered_reply_inputs(terminal)
+            texts = [str(event.content["message"]) for event in inputs]
+            start, _ = derive_request_text(texts)
+            turns.append({"user": texts[start:], "nyx": attempt.text})
+            attempt = previous
+        turns.reverse()
+        return attempt, turns
+
+    async def _judge_initiative(
+        self, state: ReplyState, attempt: InteractionAttempt
+    ) -> Literal["satisfied", "in_progress", "unmet"] | None:
+        desire = await self._desire.get_desire(attempt.source_id)
+        if desire is None or desire.status is not DesireStatus.ACTIVE:
+            return None
+        opening, previous = await self._initiative_history(attempt)
+        current = [
+            event.content["message"]
+            for event in state["input_events"][state["request_start_index"]:]
+        ]
+        evidence = json.dumps({
+            "goal": _interaction_condition(desire),
+            "opening": opening.text,
+            "previous_turns": previous,
+            "current_turn": current,
+        }, ensure_ascii=False)
+
+        async def produce(
+            retry: str | None,
+        ) -> Literal["satisfied", "in_progress", "unmet"]:
+            messages = [
+                LlmMessage(
+                    role="system", content=policy("desire", "interaction.judge", str)
+                ),
+                LlmMessage(role="user", content=evidence),
+            ]
+            if retry is not None:
+                messages.append(LlmMessage(role="user", content=retry))
+            output = await self._llm.complete(
+                messages, module="desire", output_type="interaction_goal",
+                correlation_id=state["correlation_id"], json_mode=True,
+            )
+            await self._evaluator.evaluate(output)
+            data: Any = json.loads(output.content)
+            verdict = cast(dict[str, object], data).get("verdict") if isinstance(
+                data, dict
+            ) else None
+            if verdict in ("satisfied", "in_progress", "unmet"):
+                return verdict
+            raise ValueError(policy("desire", "interaction.invalid_verdict", str))
+
+        try:
+            return await validated(produce)
+        except Exception:
+            _LOGGER.exception(
+                policy("desire", "interaction.judge_failed", str),
+                state["correlation_id"],
+            )
+            return "in_progress"
+
     async def _finalize_user_reply(
         self,
         state: ReplyState,
     ) -> Literal["committed", "refresh", "replayed"]:
+        if state.get("deferred_reply") and state["fallback"]:
+            raise ValueError(
+                policy(
+                    "expression", "reply_disposition.deferred_generation_failed", str
+                )
+            )
         body = "\n".join(state["speak"])
         if not body:
             raise ValueError(
                 policy("expression", "facade.copy.finalize_user_reply_text", str)
             )
         correlation = state["correlation_id"]
+        answered = state["answered_attempt"]
+        initiative = (
+            answered if answered is not None
+            and answered.kind is InteractionKind.INITIATE_CHAT
+            and answered.status is InteractionStatus.CLAIMED else None
+        )
+        verdict = (
+            await self._judge_initiative(state, initiative)
+            if initiative is not None else None
+        )
         attempt: InteractionAttempt | None = None
         if state["ask"] is not None and not state["fallback"]:
             now = time.time()
@@ -483,7 +777,22 @@ class ExpressionFacade:
             terminal = internal_text_event(EventType.SPEAK, body, correlation)
         if state["fallback"]:
             terminal.content.update(response_kind="fallback", attempt_id=None)
+        elif page := state.get("calendar_page"):
+            terminal.content["calendar_page"] = page
         durable = state["input_mode"] == "durable"
+        if state.get("deferred_reply"):
+            terminal.content["deferred_reply"] = True
+        if initiative is not None and verdict == "in_progress" and durable:
+            now = time.time()
+            attempt = InteractionAttempt(
+                id=str(uuid4()), kind=initiative.kind, source_id=initiative.source_id,
+                correlation_id=correlation, text=body, created_at=now,
+                expires_at=now + self._config.chat_ignore_timeout,
+            )
+            terminal.content.update(
+                attempt_id=attempt.id, expires_at=attempt.expires_at,
+                kind=attempt.kind.value, answered_initiative_id=initiative.id,
+            )
         if durable:
             terminal.content.update(
                 reply_complete=True,
@@ -508,6 +817,7 @@ class ExpressionFacade:
             state["committed_reply"] = terminal
             return "committed"
         appended = 0
+        settlement: Event | None = None
         try:
             async with database.transaction():
                 if durable:
@@ -564,6 +874,19 @@ class ExpressionFacade:
                                 str,
                             )
                         )
+                    if initiative is not None and verdict in ("satisfied", "unmet"):
+                        before = self._bus.persisted_count
+                        try:
+                            if verdict == "satisfied":
+                                settlement = await self._desire.satisfy_in_transaction(
+                                    initiative.source_id
+                                )
+                            else:
+                                settlement = await self._desire.expire_in_transaction(
+                                    initiative.source_id
+                                )
+                        finally:
+                            appended += self._bus.persisted_count - before
                 for event in events:
                     before = self._bus.persisted_count
                     try:
@@ -590,6 +913,8 @@ class ExpressionFacade:
         self._finish_return_claim(claim)
         for event in events:
             await self._bus.announce_committed(event)
+        if settlement is not None:
+            await self._bus.announce_committed(settlement)
         return "committed"
 
     async def _merge_reply_history(self, messages: list[Message]) -> None:
@@ -620,6 +945,28 @@ class ExpressionFacade:
         self._history.clear()
         self._history.extend(merged[-self._config.max_context_len :])
 
+    async def _previous_calendar_page(self) -> dict[str, object] | None:
+        for message in reversed(list(self._history)):
+            if message.role == "user":
+                break
+            if message.event_id is None:
+                continue
+            event = await self._bus.get_event(message.event_id)
+            if event is not None and event.type in (EventType.SPEAK, EventType.ASK):
+                return event.content.get("calendar_page")
+        return None
+
+    async def _archive_recorded_user(self, event: Event) -> None:
+        text = event.content["message"]
+        await self._memory.append_conversation_turn(
+            f"{event.id}:user", text, event.timestamp
+        )
+        await self._merge_reply_history([
+            Message(
+                role="user", content=text, timestamp=event.timestamp, event_id=event.id
+            )
+        ])
+
     async def _archive_user_reply(
         self,
         root_event_id: str,
@@ -643,11 +990,15 @@ class ExpressionFacade:
                     role="user",
                     content=state["message"],
                     timestamp=state["message_at"] or state["sampled_at"],
+                    archive_id=f"{root_event_id}:user",
                 )
             ]
             keys = [f"{root_event_id}:user"]
         else:
             inputs = await self._covered_reply_inputs(terminal)
+            if terminal.content.get("deferred_reply") is True:
+                # The original was archived before this reply could be admitted.
+                inputs = []
             users = [
                 Message(
                     role="user",
@@ -668,6 +1019,7 @@ class ExpressionFacade:
             content=body,
             timestamp=terminal.timestamp,
             event_id=terminal.id,
+            archive_id=f"{root_event_id}:nyx",
             fast=state is not None and state["mode"] is ContextMode.FAST,
         )
         messages = [*users, reply]
@@ -1005,34 +1357,60 @@ class ExpressionFacade:
         self, reply_event_id: str, reply_to: str | None = None
     ) -> InteractionAttempt | None:
         """Claim at most one interaction for this user event."""
-        if self._interaction_store is None:
+        store = self._interaction_store
+        if store is None:
             return None
-        attempt = await self._interaction_store.claim_reply(reply_event_id, reply_to)
-        if attempt is None and reply_to is not None:
-            event = await self._bus.get_event(reply_event_id)
-            if event is not None and event.type is EventType.USER_MESSAGE:
-                closing = await self._interaction_store.get(reply_to)
-                if (
-                    closing is not None
-                    and closing.kind is InteractionKind.INITIATE_CHAT
-                    and closing.status is InteractionStatus.CLAIMED
-                    and closing.answer_event_id is None
-                ):
-                    await self._desire.expire(closing.source_id)
-                return await self._interaction_store.record_late_answer(
-                    reply_to, reply_event_id, event.timestamp
-                )
-        if attempt is None:
-            return None
+        settlement: Event | None = None
         try:
-            if (
-                attempt.kind is InteractionKind.INITIATE_CHAT
-                and attempt.status is InteractionStatus.CLAIMED
-            ):
-                await self._desire.satisfy(attempt.source_id, True)
+            async with store.db.transaction():
+                event = await self._bus.get_event(reply_event_id)
+                attempt = await store.claim_reply(reply_event_id, reply_to)
+                if (
+                    event is None and attempt is not None
+                    and attempt.kind is InteractionKind.INITIATE_CHAT
+                    and attempt.status is InteractionStatus.CLAIMED
+                ):
+                    # Initiative evidence must be recoverable from committed inputs.
+                    await store.release_claim(attempt.id, reply_event_id)
+                    return None
+                if (
+                    event is not None and attempt is not None
+                    and attempt.kind is InteractionKind.INITIATE_CHAT
+                    and attempt.status is InteractionStatus.CLAIMED
+                    and attempt.paused_at is None
+                    and event.timestamp >= attempt.expires_at
+                    and await store.finish_expired(attempt.id, reply_event_id)
+                ):
+                    settlement = await self._desire.expire_in_transaction(
+                        attempt.source_id
+                    )
+                    if reply_to is not None:
+                        reply_to = attempt.id
+                    attempt = None
+                if (
+                    attempt is None and reply_to is not None
+                    and event is not None and event.type is EventType.USER_MESSAGE
+                ):
+                    closing = await store.get(reply_to)
+                    if (
+                        settlement is None and closing is not None
+                        and closing.kind is InteractionKind.INITIATE_CHAT
+                        and closing.status is InteractionStatus.CLAIMED
+                        and closing.answer_event_id is None
+                        and await store.finish_expired(closing.id)
+                    ):
+                        settlement = await self._desire.expire_in_transaction(
+                            closing.source_id
+                        )
+                    attempt = await store.record_late_answer(
+                        reply_to, reply_event_id, event.timestamp
+                    )
         except BaseException:
-            await self._interaction_store.release_claim(attempt.id, reply_event_id)
+            if settlement is not None and not await self._bus.is_durable(settlement.id):
+                self._bus.persisted_count -= 1
             raise
+        if settlement is not None:
+            await self._bus.announce_committed(settlement)
         return attempt
 
     async def pending_questions(self) -> list[InteractionAttempt]:
@@ -1081,8 +1459,16 @@ class ExpressionFacade:
                             content=await self._delivered_reply_text(terminal),
                             timestamp=terminal.timestamp,
                             event_id=terminal.id,
+                            archive_id=f"{root.id}:nyx",
                         )
                     )
+                elif event.type is EventType.REPLY_DISPOSITION:
+                    user = await self._bus.get_event(event.correlation_id)
+                    if user is not None and user.type is EventType.USER_MESSAGE:
+                        restored.append(Message(
+                            role="user", content=user.content["message"],
+                            timestamp=user.timestamp, event_id=user.id,
+                        ))
                 elif event.type in (
                     EventType.INITIATE_CHAT,
                     EventType.READING_QUESTION,
@@ -1240,6 +1626,7 @@ class ExpressionFacade:
                     content=await self._delivered_reply_text(terminal),
                     timestamp=terminal.timestamp,
                     event_id=terminal.id,
+                    archive_id=f"{terminal.correlation_id}:nyx",
                 ),
             )
         return None
@@ -1293,9 +1680,11 @@ class ExpressionFacade:
         activity_context: ActivityContext | None = None,
         discussion: bool | None = None,
         annotation: ReplyAnnotation | None = None,
+        *,
+        deferred: bool = False,
     ) -> None:
         """完整回复流程：跑 LangGraph 图，内部发布 think/speak/ask。"""
-        claimed_return = self._claim_pending_return()
+        claimed_return = None if deferred else self._claim_pending_return()
         answered: InteractionAttempt | None = None
         initial: ReplyState | None = None
         now = time.time()
@@ -1315,8 +1704,8 @@ class ExpressionFacade:
                 await self._bus.get_event(annotation["reply_event_id"])
                 if annotation is not None else None
             )
-            # 用户说话 = 回应了之前的问句/搭话；清等待状态（不判断是否真在答）。
-            if annotation is None and (
+            # Claim the waiting reply target. Goal settlement uses the finalized turn.
+            if not deferred and annotation is None and (
                 reply_to is not None
                 or user_event is None
                 or "quote_message_id" not in user_event.content
@@ -1338,12 +1727,14 @@ class ExpressionFacade:
                 reading_context = await self._reading_context_reader(
                     answered.source_id, f"{answered.text}\n{msg}"
                 )
-            if self._interaction_store is None and annotation is None:
+            if not deferred and self._interaction_store is None and annotation is None:
                 self._waiting_user = False
                 self._ask_cid = None
-                if self._pending_chat_desire_id is not None:
-                    await self._desire.satisfy(self._pending_chat_desire_id, True)
-                self._pending_chat_desire_id = None
+            if (
+                answered is not None and answered.kind is InteractionKind.INITIATE_CHAT
+                and answered.status is InteractionStatus.CLAIMED
+            ):
+                quoted_initiative, _ = await self._initiative_history(answered)
             if (
                 self._initiative is not None
                 and quoted_initiative is not None
@@ -1374,6 +1765,10 @@ class ExpressionFacade:
             temporal_context = await self._temporal_context(
                 now, correlation_id, claimed_return
             )
+            if deferred:
+                temporal_context += "\n\n" + policy(
+                    "expression", "reply_disposition.reconsider_reply_context", str
+                )
             if self._initiative is not None:
                 temporal_context += "\n\n" + await self._initiative.plans.context(
                     msg, now
@@ -1387,11 +1782,18 @@ class ExpressionFacade:
                     quoted_initiative.text, quoted_initiative.created_at,
                     quoted_initiative.status, quoted=True,
                 )
+                if quoted_initiative.kind is InteractionKind.INITIATE_CHAT:
+                    desire = await self._desire.get_desire(quoted_initiative.source_id)
+                    if desire is not None and desire.status is DesireStatus.ACTIVE:
+                        temporal_context += "\n\n" + policy(
+                            "desire", "interaction.reply", str
+                        ).format(p0=_interaction_condition(desire))
             initial = {
                 "input_mode": "durable" if user_event is not None else "direct",
                 "input_events": [user_event] if user_event is not None else [],
                 "input_revision": 0,
-                "input_closed": user_event is None,
+                "input_closed": deferred or user_event is None,
+                "deferred_reply": deferred,
                 "request_start_index": 0,
                 "retrieval_query": "",
                 "reasoning_steps": [],
@@ -1416,7 +1818,10 @@ class ExpressionFacade:
                 "mode": ContextMode.FAST,
                 # 朴素回溯最近 max_context_len 条（快通道用，不含当前消息）；
                 # 慢通道在 assemble 重截断。
-                "context": list(self._history)[-self._config.max_context_len :],
+                "context": [
+                    item for item in self._history
+                    if not deferred or item.event_id != correlation_id
+                ],
                 "conversation_segments": [],
                 "memories": [],
                 "facts": [],
@@ -1661,6 +2066,8 @@ class ExpressionFacade:
             raise ValueError(
                 "An initiative requires a desire or a scheduled occurrence"
             )
+        if desire is not None and self._interaction_store is None:
+            return False
         service = self._initiative
         topic = (
             Topic.decode(desire.initiative_ref)
@@ -1709,6 +2116,10 @@ class ExpressionFacade:
             ).format(
                 p0=format_prompt_time(desire.created_at if desire else started_at)
             ) + build_initiate_chat_prompt(description)
+            if desire is not None:
+                user += policy("desire", "interaction.opening", str).format(
+                    p0=_interaction_condition(desire)
+                )
             if evidence:
                 user += (
                     "\n"
@@ -1847,9 +2258,6 @@ class ExpressionFacade:
                     ),
                 )
             )
-            if self._interaction_store is None and desire is not None:
-                self._pending_chat_desire_id = desire.id
-                self._chat_at = time.time()
             return True
         except InitiationSkipped:
             self._release_return_claim(claimed_return)
@@ -1998,30 +2406,40 @@ class ExpressionFacade:
         return template.format(subject=subject)
 
     async def check_timeouts(self, now: float) -> None:
-        """超时收尾（tick 心跳直呼）：问句到期仅结束等待；
-        搭话被忽略 → 淘汰该互动欲（expire 内值回灌 +0.3）。"""
-        if self._interaction_store is not None:
+        """Close the wait and its linked desire together when the deadline passes."""
+        store = self._interaction_store
+        if store is not None:
             while True:
-                attempt = await self._interaction_store.claim_expired(now)
-                if attempt is None:
-                    return
+                settlement: Event | None = None
                 try:
-                    if attempt.kind is InteractionKind.INITIATE_CHAT:
-                        await self._desire.expire(attempt.source_id)
-                except Exception:
-                    await self._interaction_store.release_claim(attempt.id)
+                    async with store.db.transaction():
+                        attempt = await store.claim_expired(now)
+                        if attempt is None or not await store.finish_expired(
+                            attempt.id
+                        ):
+                            return
+                        if attempt.kind is InteractionKind.INITIATE_CHAT:
+                            settlement = await self._desire.expire_in_transaction(
+                                attempt.source_id
+                            )
+                except BaseException:
+                    if settlement is not None and not await self._bus.is_durable(
+                        settlement.id
+                    ):
+                        self._bus.persisted_count -= 1
                     raise
-                if not await self._interaction_store.finish_expired(attempt.id):
-                    return
+                if settlement is not None:
+                    await self._bus.announce_committed(settlement)
         if self._waiting_user and now - self._ask_at >= self._config.ask_timeout:
             self._waiting_user = False
             self._ask_cid = None
-        if (
-            self._pending_chat_desire_id is not None
-            and now - self._chat_at >= self._config.chat_ignore_timeout
-        ):
-            await self._desire.expire(self._pending_chat_desire_id)
-            self._pending_chat_desire_id = None
+
+
+def _interaction_condition(desire: ShortTermDesire) -> str:
+    """Legacy goals use the desire's original description as the criterion."""
+    if desire.goal is not None and desire.goal.completion_condition is not None:
+        return desire.goal.completion_condition
+    return desire.description
 
 
 def _ask_event(

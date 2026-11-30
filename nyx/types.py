@@ -147,10 +147,11 @@ class MemoryFact:
 
 # ---- 欲望 ----
 @dataclass
-class Goal:  # 可量化目标，规则可判
-    action: GoalAction  # read / write / observe
+class Goal:
+    action: GoalAction
     count: int  # 达成所需次数
     topic: str | None = None
+    completion_condition: str | None = None
 
 
 @dataclass
@@ -398,6 +399,16 @@ class Message:
     activity_type: ActivityType | None = None
     activity_summary: str | None = None
     event_id: str | None = None
+    # The reply root and its terminal event have different IDs.
+    archive_id: str | None = None
+
+    @property
+    def conversation_archive_id(self) -> str | None:
+        if self.archive_id is not None:
+            return self.archive_id
+        if self.role == "user" and self.event_id is not None:
+            return f"{self.event_id}:user"
+        return None
 
 
 @dataclass

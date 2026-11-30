@@ -6,7 +6,8 @@ import json
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
+from datetime import time as day_time
 from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
@@ -45,6 +46,11 @@ def _local_input(value: float) -> str:
     return datetime.fromtimestamp(value, USER_TIMEZONE).replace(
         tzinfo=None
     ).isoformat(timespec="minutes")
+
+
+def calendar_day_bounds(day: date) -> tuple[float, float]:
+    start = datetime.combine(day, day_time.min, USER_TIMEZONE)
+    return start.timestamp(), (start + timedelta(days=1)).timestamp()
 
 
 class _PlanInput(BaseModel):
@@ -104,6 +110,12 @@ class PersonalPlan:
     remind: bool
     completed: bool
     version: int
+
+    def overlaps(self, start: float, end: float) -> bool:
+        return (
+            self.start_at is not None and self.end_at is not None
+            and self.start_at < end and self.end_at > start
+        )
 
     def facts(self) -> dict[str, object]:
         facts: dict[str, object] = {
@@ -183,12 +195,15 @@ class PersonalPlans:
                 yield conn
 
     async def list(self, *, events_only: bool = False) -> list[PersonalPlan]:
-        where = "WHERE kind='event' " if events_only else ""
+        query = (
+            "SELECT * FROM personal_plan WHERE kind='event' "
+            "ORDER BY start_at NULLS LAST, id"
+            if events_only else
+            "SELECT * FROM personal_plan "
+            "ORDER BY completed, start_at NULLS LAST, kind, progress_at DESC, id"
+        )
         async with self._read():
-            cursor = await self._db.conn.execute(
-                f"SELECT * FROM personal_plan {where}"
-                "ORDER BY completed, start_at NULLS LAST, kind, progress_at DESC, id"
-            )
+            cursor = await self._db.conn.execute(query)
             return [_plan(row) for row in await cursor.fetchall()]
 
     async def _get(self, identity: str) -> PersonalPlan | None:
@@ -343,24 +358,29 @@ class PersonalPlans:
         offsets = policy("initiative", "plans.context_dates", dict[str, int])
         dates = {today + timedelta(days=offset) for key, offset in offsets.items()
                  if key in message} or {today}
+        today_bounds = calendar_day_bounds(today)
+        requested_bounds = [calendar_day_bounds(day) for day in dates]
         terms = set(text_tokens(message))
 
-        def rank(plan: PersonalPlan) -> tuple[bool, bool, bool, int, float]:
+        def rank(plan: PersonalPlan) -> tuple[bool, bool, bool, bool, bool, int, float]:
             anchor = plan.start_at if plan.start_at is not None else plan.checkpoint_at
             hits = terms.intersection(text_tokens(plan.title))
+            active_event = (
+                not plan.completed and plan.start_at is not None
+                and plan.end_at is not None and plan.start_at <= now < plan.end_at
+            )
             matches_day = False
             if anchor is not None:
                 start = datetime.fromtimestamp(anchor, USER_TIMEZONE).date()
-                end = datetime.fromtimestamp(
-                    plan.end_at if plan.end_at is not None else anchor, USER_TIMEZONE,
-                ).date()
                 matches_day = (
-                    any(start <= day <= end for day in dates)
+                    start in dates
+                    or any(plan.overlaps(*bounds) for bounds in requested_bounds)
                     or start.isoformat() in message
                     or f"{start.month}月{start.day}日" in message
                 )
             return (
-                plan.title not in message, not matches_day, plan.completed,
+                not active_event, plan.title not in message, not matches_day,
+                not plan.overlaps(*today_bounds), plan.completed,
                 -len(hits), abs((anchor if anchor is not None else now) - now),
             )
 

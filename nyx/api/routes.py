@@ -603,7 +603,8 @@ def build_app(
                 "AND NOT EXISTS (SELECT 1 FROM event_effect f WHERE f.event_id = e.id "
                 "AND f.consumer_id = d.consumer_id) "
                 "AND NOT EXISTS (SELECT 1 FROM event_log reply WHERE "
-                "reply.correlation_id = e.id AND reply.type IN ('speak', 'ask')) "
+                "reply.correlation_id = e.id "
+                "AND reply.type IN ('speak', 'ask', 'reply_disposition')) "
                 "ORDER BY CASE WHEN d.status = 'dead_letter' THEN 1 ELSE 0 END, "
                 "e.event_seq LIMIT 1001"
             )

@@ -9,7 +9,7 @@ import tempfile
 import time
 from contextlib import ExitStack
 from copy import copy
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
 from uuid import uuid4
@@ -288,7 +288,16 @@ async def main(real_model):
                 stack.enter_context(patch(f"nyx.{module}.time", clock))
             await trajectory(Path(directory) / "plans", clock, Model(real))
             clock.now = Clock.now
+            await calendar_lookup(Path(directory) / "lookup", Model(real))
             await calendar_chat(Path(directory) / "chat", Model(real))
+
+
+async def calendar_turn(app, client, model, phase, message, target=None):
+    model.calendar_case.update(phase=phase, target=target)
+    async with SUPPORT["stream"](client) as stream:
+        return await CONTINUITY["main_chat"](
+            app, client, stream, message, timeout=150,
+        )
 
 
 async def calendar_chat(folder, model):
@@ -306,11 +315,7 @@ async def calendar_chat(folder, model):
             await finish(log_id, result, error)
 
         async def say(phase, message, target=None):
-            model.calendar_case.update(phase=phase, target=target)
-            async with SUPPORT["stream"](client) as stream:
-                return await CONTINUITY["main_chat"](
-                    app, client, stream, message, timeout=150,
-                )
+            return await calendar_turn(app, client, model, phase, message, target)
 
         with patch.object(registry, "finish_execution", check_receipt):
             created = await say("create", f"把明天下午两点到三点的{title}加进我的日程表，开启这条日程的催促。")
@@ -338,13 +343,83 @@ async def calendar_chat(folder, model):
             })
             clarification = await say("ambiguous", f"把日程表里的{title}删掉。")
             if model.real is not None:
-                assert "？" in clarification.content["content"] or "?" in clarification.content["content"]
+                body = clarification.content["content"]
+                assert "？" in body or "?" in body, body
             assert len((await client.get(PREFIX)).json()) == 2
             await say("delete", "就1月8日那条。", moved[0])
             assert (await client.get(PREFIX)).json() == [duplicate]
             assert atomic_receipts == ["create", "update", "delete"]
             print("PASS ambiguous delete leaves both events and a clarified delete "
                   "commits one event with its tool receipt", flush=True)
+
+
+async def calendar_lookup(folder, model):
+    async with SUPPORT["fixture"](folder, model, fast=True) as (app, client, _):
+        page_size = policy("initiative", "calendar_tools.page_size", int)
+        fixtures = [
+            ("去年复盘", "2032-12-31T14:00", "2032-12-31T15:00", True),
+            ("午夜前结束", "2033-01-06T23:00", "2033-01-07T00:00", False),
+            ("跨夜值班", "2033-01-06T23:30", "2033-01-07T03:00", False),
+            ("今日体能课", "2033-01-07T18:00", "2033-01-07T20:00", False),
+            ("蓝桉答辩彩排", "2033-01-09T15:00", "2033-01-09T16:00", False),
+        ]
+        dates = [date(2033, 2, 1) + timedelta(days=n)
+                 for n in range(2 * page_size - len(fixtures) + 2)]
+        extra = [(f"工坊课程{n}", f"{day}T18:00", f"{day}T20:00", False)
+                 for n, day in enumerate(dates, 1)]
+        created = []
+        for name, start, end, completed in [*fixtures, *extra]:
+            item = await put(client, str(uuid4()), {
+                "kind": "event", "title": name, "start": start,
+                "end": end, "completed": completed,
+            })
+            created.append(item)
+        goal = "日程查询应排除的目标"
+        await put(client, str(uuid4()), {"kind": "short_goal", "title": goal})
+        count = len(fixtures) + len(extra)
+
+        async def inspect_list(phase, message, first, last, names):
+            reply = await calendar_turn(
+                app, client, model, phase, message,
+            )
+            assert not any(
+                kind in {"tool", "reply"} and correlation == reply.correlation_id
+                for kind, correlation, _ in model.calls
+            )
+            page_heading = policy("expression", "tool_pipeline.reply.calendar.page", str)
+            matched = len(names) if phase == "list_today" else count
+            heading = page_heading.format(count=matched, first=first, last=last)
+            _, found, facts = reply.content["content"].partition(heading)
+            assert found, (phase, reply.content)
+            lines = facts.splitlines()[1:]
+            assert len(lines) == len(names) and all(
+                f"「{name}」" in line for line, name in zip(lines, names, strict=True)
+            ), lines
+
+        ordered = [name for name, *_ in (*fixtures, *extra)]
+        await inspect_list(
+            "list_all", "全部的日程吧。",
+            1, page_size, ordered[:page_size],
+        )
+        first = created[0]
+        response = await client.delete(
+            f"{PREFIX}/{first['id']}", params={"version": first["version"]},
+        )
+        assert response.status_code == 204
+        ordered.pop(0)
+        count -= 1
+        page_start = page_size - 1
+        for offset in range(page_start, count, page_size):
+            stop = min(offset + page_size, count)
+            await inspect_list(
+                "list_next", "下一页。", offset + 1, stop, ordered[offset:stop],
+            )
+        await inspect_list(
+            "list_today", "我今天有哪些日程？", 1, 2,
+            ["跨夜值班", "今日体能课"],
+        )
+        print("PASS all calendar events in chronological pages and Beijing day overlap",
+              flush=True)
 
 
 if __name__ == "__main__":

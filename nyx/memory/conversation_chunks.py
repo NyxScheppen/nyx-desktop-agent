@@ -3,9 +3,11 @@
 import hashlib
 import re
 from collections import Counter
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, replace
 
 from nyx.policy import policy
+from nyx.types import ConversationSegment
 
 _TURN_START = policy("memory", "conversation_chunks._TURN_START", re.Pattern[str])
 _TOKENS = policy("memory", "conversation_chunks._TOKENS", re.Pattern[str])
@@ -161,4 +163,56 @@ def evidence_excerpt(
             <= max_chars
         ):
             ranges = proposed
-    return "\n[…]\n".join(raw[a:b] for a, b in ranges), ranges
+    return _render_excerpt(raw, ranges), ranges
+
+
+def _render_excerpt(raw: str, ranges: list[tuple[int, int]]) -> str:
+    return "\n[…]\n".join(raw[start:end] for start, end in ranges)
+
+
+def exclude_conversation_turns(
+    segment: ConversationSegment, visible_turns: Mapping[str, str]
+) -> ConversationSegment | None:
+    """Subtract already-visible turns from the selected source ranges."""
+    if not visible_turns.keys() & set(segment.raw_event_ids):
+        return segment
+    raw = segment.raw_content
+    turns = list(_TURN_START.finditer(raw))
+    # Legacy raw text has no stored turn offsets. A speaker-looking line in a
+    # message may make the boundaries ambiguous, so keep that excerpt intact.
+    if len(turns) != len(segment.raw_event_ids) or turns[0].start() != 0:
+        return segment
+    ranges = segment.retrieval_ranges
+    if not ranges:
+        if segment.retrieval_excerpt is not None:
+            return segment
+        ranges = [(0, len(raw))]
+    ends = [*(turn.start() - 1 for turn in turns[1:]), len(raw)]
+    # Edited archive text can retain its original IDs. Keep corrected material.
+    excluded = [
+        (turn.start(), end)
+        for identity, turn, end in zip(segment.raw_event_ids, turns, ends, strict=True)
+        if visible_turns.get(identity) == raw[turn.end():end]
+    ]
+    remaining: list[tuple[int, int]] = []
+    for start, end in ranges:
+        cursor = start
+        for left, right in excluded:
+            if left >= end:
+                break
+            if right <= cursor:
+                continue
+            if cursor < left and raw[cursor:left].strip():
+                remaining.append((cursor, left))
+            cursor = right
+        if cursor < end and raw[cursor:end].strip():
+            remaining.append((cursor, end))
+    if not remaining:
+        return None
+    if remaining == ranges:
+        return segment
+    return replace(
+        segment,
+        retrieval_excerpt=_render_excerpt(raw, remaining),
+        retrieval_ranges=remaining,
+    )

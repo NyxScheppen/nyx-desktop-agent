@@ -67,6 +67,7 @@ def _build_desire_prompt(
     parent: LongTermDesire | None = None,
     canon: str = "",
     memories: list[str] | None = None,
+    initiative_evidence: str | None = None,
 ) -> str:
     prompt = policy(
         "desire", "lifecycle.templates.build_desire_prompt_text", str
@@ -86,11 +87,18 @@ def _build_desire_prompt(
         }, ensure_ascii=False)
     if type_ is DesireType.CREATION:
         prompt += policy("desire", "lifecycle.parameters.creation_instruction", str)
+    if type_ is DesireType.INTERACTION:
+        prompt += policy("desire", "lifecycle.parameters.interaction_instruction", str)
+        if initiative_evidence is not None:
+            prompt += policy(
+                "desire", "lifecycle.templates.initiative_evidence", str
+            ).format(p0=initiative_evidence)
     return prompt
 
 
-def _parse_desire(raw: str) -> tuple[str, int]:
-    """Parse the only two fields owned by the model: description and count."""
+def _parse_desire(
+    raw: str, type_: DesireType, topic: str | None
+) -> tuple[str, Goal]:
     data = json.loads(raw)
     if not isinstance(data, dict):
         raise ValueError(
@@ -105,7 +113,21 @@ def _parse_desire(raw: str) -> tuple[str, int]:
     count = parsed.get("count")
     if not isinstance(count, int) or isinstance(count, bool) or count <= 0:
         raise ValueError(policy("desire", "lifecycle.copy.parse_desire_text_2", str))
-    return description.strip(), count
+    condition = None
+    if type_ is DesireType.INTERACTION:
+        condition = parsed.get("completion_condition")
+        if not isinstance(condition, str) or not condition.strip():
+            raise ValueError(
+                policy("desire", "lifecycle.copy.parse_completion_condition", str)
+            )
+        condition = condition.strip()
+    if type_ is not DesireType.EXPLORATION:
+        count = policy("desire", "lifecycle.parameters.single_goal_count", int)
+    goal = Goal(
+        _GOAL_ACTION_BY_DESIRE[type_], count,
+        topic if type_ is not DesireType.REST else None, condition,
+    )
+    return description.strip(), goal
 
 
 ListMemories = Callable[[], Awaitable[list[Memory]]]
@@ -156,15 +178,6 @@ def _pick_parent_long_term(
         key=lambda desire: (-desire.strength, desire.created_at, desire.id),
         default=None,
     )
-
-
-def _build_goal(desire_type: DesireType, count: int, topic: str | None) -> Goal | None:
-    action = _GOAL_ACTION_BY_DESIRE.get(desire_type)
-    if action is None:
-        return None
-    if desire_type is DesireType.CREATION:
-        count = policy("desire", "lifecycle.parameters.creation_goal_count", int)
-    return Goal(action=action, count=count, topic=topic)
 
 
 class DesireLifecycle:
@@ -253,6 +266,7 @@ class DesireLifecycle:
         *,
         event_id: str | None = None,
         initiative_ref: str | None = None,
+        initiative_evidence: str | None = None,
     ) -> list[ShortTermDesire]:
         """DESIRE_EVAL：衰减 → 长期加压 → 疲惫加压 → 达峰判定 → 只生成最迫切的 1 个。"""
         async with self._eval_lock:
@@ -345,7 +359,7 @@ class DesireLifecycle:
                     initiative_ref,
                 ) = pending_attempt
                 try:
-                    description, count = _parse_desire(raw_content)
+                    description, goal = _parse_desire(raw_content, target.type, seed)
                 except ValueError:
                     await self._store.delete_generation_attempt(desire_id)
                     self._logger.exception(
@@ -400,6 +414,7 @@ class DesireLifecycle:
                             "content": _build_desire_prompt(
                                 target.type, seed, related_history, parent=parent,
                                 canon=self._canon, memories=related_memories,
+                                initiative_evidence=initiative_evidence,
                             ),
                         },
                     ],
@@ -410,7 +425,7 @@ class DesireLifecycle:
                 )
                 await self._evaluator.evaluate(output)
                 try:
-                    description, count = _parse_desire(output.content)
+                    description, goal = _parse_desire(output.content, target.type, seed)
                 except ValueError:
                     self._logger.exception(
                         policy("desire", "lifecycle.copy.run_eval_text_5", str),
@@ -430,10 +445,8 @@ class DesireLifecycle:
                 )
                 created_at = now
 
-        goal = _build_goal(target.type, count, seed)
-
         # Exploration compares concrete questions; a broad seed is not a duplicate.
-        new_topic = goal.topic if goal is not None else None
+        new_topic = goal.topic
         pending_with_drive = [
             desire
             for desire in await self._store.list_pending()
@@ -584,6 +597,12 @@ class DesireLifecycle:
         if event is not None:
             await self._bus.announce_committed(event)
 
+    async def satisfy_in_transaction(
+        self, desire_id: str, goal_met: bool
+    ) -> Event | None:
+        """Settle inside the caller's transaction and return the stored event."""
+        return await self._satisfy_request(desire_id, goal_met, in_transaction=True)
+
     async def _satisfy_request(
         self, desire_id: str, goal_met: bool, *, in_transaction: bool
     ) -> "Event | None":
@@ -596,9 +615,9 @@ class DesireLifecycle:
         if desire.status is DesireStatus.ACTIVE:
             desire.status = DesireStatus.PENDING
         if goal_met and desire.goal is not None:
-            if desire.type is DesireType.CREATION:
+            if desire.type in (DesireType.CREATION, DesireType.INTERACTION):
                 desire.goal.count = policy(
-                    "desire", "lifecycle.parameters.creation_goal_count", int
+                    "desire", "lifecycle.parameters.single_goal_count", int
                 )
                 desire.goal_progress = desire.goal.count
             else:
@@ -642,6 +661,10 @@ class DesireLifecycle:
             event = await self._expire_request(desire_id)
         if event is not None:
             await self._bus.announce_committed(event)
+
+    async def expire_in_transaction(self, desire_id: str) -> Event | None:
+        """Expire inside the caller's transaction and return the stored event."""
+        return await self._expire_request(desire_id)
 
     async def _expire_request(self, desire_id: str) -> "Event | None":
         desire = await self._store.get_desire(desire_id)

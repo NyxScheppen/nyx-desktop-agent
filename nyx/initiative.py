@@ -241,7 +241,7 @@ class Initiative:
                     "AND f.consumer_id=d.consumer_id) "
                     "AND NOT EXISTS (SELECT 1 FROM event_log r "
                     "WHERE r.correlation_id=e.id "
-                    "AND r.type IN ('speak', 'ask')) LIMIT 1"
+                    "AND r.type IN ('speak', 'ask', 'reply_disposition')) LIMIT 1"
                 )
             ).fetchone()
         return row is not None

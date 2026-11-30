@@ -7,6 +7,7 @@ import math
 import re
 import time
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from datetime import datetime
 from typing import Any, cast
 
@@ -23,6 +24,7 @@ from nyx.types import (
     CurrentState,
     Event,
     InnerDocument,
+    InnerTopic,
     Memory,
     MemoryFact,
     Message,
@@ -53,6 +55,7 @@ _BACKTRACK_MAX_GAP_SECONDS = policy(
 _SHORT_ACKS = policy("expression", "prompt._SHORT_ACKS", set[str])
 _TOPIC_STOP_TERMS = policy("expression", "prompt._TOPIC_STOP_TERMS", set[str])
 _WANDER_GUIDANCE = policy("expression", "prompt._WANDER_GUIDANCE", str)
+REPLY_INTENT_GUIDANCE = policy("expression", "prompt.REPLY_INTENT_GUIDANCE", str)
 
 
 def build_reply_query(messages: Sequence[str], prior: Sequence[str]) -> str:
@@ -182,17 +185,19 @@ def build_system_prompt(
     allow_wander: bool = False,
     tool_feedback: str = "",
     reply_tool_facts: bool = False,
+    *,
+    inner_topics: list[InnerTopic] | None = None,
 ) -> str:
     """拼 system prompt：角色设定 + 状态 + 欲望 + 自我认知 + 记忆 + 工具结果。
 
     canon 为静态原型与能力边界文本（nyx/prompts/canon.md，由组合根读入传入）。
     ask_guidance 为主动提问指导（nyx/prompts/ask.md），仅慢通道/搭话注入，None 跳过。
-    快慢通道均读取 state.inner_document；memories 为空时跳过记忆段。
+    普通回复可指定内在主题；其余调用方默认使用完整文档。
     tool_outputs 为 use_tools 节点查到的工具结果（慢通道专属），空则跳过。
     """
     parts: list[str] = [
         policy("expression", "prompt.copy.role_heading", str) + "\n" + canon,
-        _inner_document_block(state.inner_document),
+        _inner_document_block(state.inner_document, inner_topics),
         _state_block(state),
     ]
     if state.active_desires:
@@ -243,7 +248,7 @@ def build_system_prompt(
         parts.append(_tool_outputs_block(
             tool_outputs or [], tool_feedback, reply_facts=reply_tool_facts,
         ))
-    return "\n\n".join(parts)
+    return "\n\n".join(part for part in parts if part)
 
 
 def describe_local_time(now: float) -> dict[str, str]:
@@ -456,17 +461,11 @@ def format_dialogue_time(timestamp: float | None) -> str:
     return local.strftime("%Y-%m-%d %H:%M") if local else format_prompt_time(None)
 
 
-def build_user_prompt(
-    message: str, context: list[Message], annotation: ReplyAnnotation | None = None,
-    *, message_at: float | None = None, annotation_at: float | None = None,
-    include_message_time: bool = True,
-) -> str:
-    """拼 user prompt：对话历史（按时间升序的回溯上下文）+ 本次用户消息。
-
-    不含 think/speak 任务指令——那是 表达节点的活
-    （think 说「内心思考」、speak 说「说给用户」）。
-    """
+def _recent_dialogue(
+    context: Sequence[Message],
+) -> tuple[str, str | None, dict[str, str]]:
     newest_first: list[str] = []
+    visible_turns: dict[str, str] = {}
     used = len(_HISTORY_BLOCK_HEADER)
     group: str | None = None
     latest_group: str | None = None
@@ -508,11 +507,27 @@ def build_user_prompt(
         rendered = _bounded_text(entry, min(_MATERIAL_ITEM_MAX_CHARS, remaining))
         newest_first.append(rendered)
         used += len(rendered) + 1
-    parts: list[str] = []
-    if group is not None:
-        parts.append(
-            "\n".join([_HISTORY_BLOCK_HEADER, group, *reversed(newest_first)])
-        )
+        archive_id = m.conversation_archive_id
+        if rendered == entry and archive_id is not None:
+            visible_turns[archive_id] = m.content
+    if group is None:
+        return "", None, visible_turns
+    history = "\n".join([_HISTORY_BLOCK_HEADER, group, *reversed(newest_first)])
+    return history, latest_group, visible_turns
+
+
+def visible_conversation_turns(context: Sequence[Message]) -> dict[str, str]:
+    """Only fully rendered messages can replace their recalled excerpts."""
+    return _recent_dialogue(context)[2]
+
+
+def build_user_prompt(
+    message: str, context: list[Message], annotation: ReplyAnnotation | None = None,
+    *, message_at: float | None = None, annotation_at: float | None = None,
+    include_message_time: bool = True,
+) -> str:
+    """拼 user prompt：对话历史（按时间升序的回溯上下文）+ 本次用户消息。"""
+    history, latest_group, _ = _recent_dialogue(context)
     local = dialogue_local_time(message_at)
     current_time = (
         local.strftime("%H:%M")
@@ -532,7 +547,7 @@ def build_user_prompt(
             p3=annotation["comment"],
             p4=current,
         )
-    return "\n\n".join([*parts, current])
+    return "\n\n".join(part for part in (history, current) if part)
 
 
 def _segment_entry(segment: ConversationSegment | str) -> str:
@@ -650,6 +665,30 @@ def _topic_terms(text: str) -> set[str]:
                 if part[i : i + 2] not in _TOPIC_STOP_TERMS
             )
     return terms
+
+
+def select_reply_inner_topics(
+    document: InnerDocument, message: str, context: Sequence[Message]
+) -> list[InnerTopic]:
+    """Use the current message to anchor title matches and nearby turns to rank them."""
+    current = _topic_terms(message)
+    if not current:
+        return []
+    recent_limit = policy(
+        "expression", "prompt.reply_inner_topics.recent_messages", int
+    )
+    nearby = _topic_terms("\n".join(item.content for item in context[-recent_limit:]))
+    generic = policy("expression", "prompt.reply_inner_topics.ignore_terms", set[str])
+    matches: list[tuple[int, int, InnerTopic]] = []
+    for topic in document.topics:
+        title = _topic_terms(topic.title.partition(" [")[0]) - generic
+        direct = len(title & current)
+        combined = len(title & (current | nearby))
+        if direct:
+            matches.append((direct, combined, topic))
+    matches.sort(key=lambda match: (-match[0], -match[1]))
+    limit = policy("expression", "prompt.reply_inner_topics.max_topics", int)
+    return [topic for _, _, topic in matches[:limit]]
 
 
 # ---- 内部 ----
@@ -790,11 +829,21 @@ def _desires_block(desires: list[ShortTermDesire]) -> str:
     return "\n".join(lines)
 
 
-def _inner_document_block(narrative: InnerDocument) -> str:
+def _inner_document_block(
+    narrative: InnerDocument, topics: list[InnerTopic] | None = None
+) -> str:
+    if topics == []:
+        return ""
     header = policy(
         "expression", "prompt.parameters.inner_document_block_result_text", str
     )
+    if topics is not None:
+        narrative = replace(narrative, topics=topics)
     body = render_document(narrative, include_anchors=False)
+    if topics is not None:
+        body = _bounded_text(
+            body, policy("expression", "prompt.reply_inner_topics.max_chars", int)
+        )
     return "\n\n".join(part for part in (header, body) if part)
 
 

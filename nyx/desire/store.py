@@ -469,7 +469,10 @@ def _std_row(
 def _goal_json(g: Goal | None) -> str | None:
     if g is None:
         return None
-    return json.dumps({"action": g.action.value, "count": g.count, "topic": g.topic})
+    return json.dumps({
+        "action": g.action.value, "count": g.count, "topic": g.topic,
+        "completion_condition": g.completion_condition,
+    }, ensure_ascii=False)
 
 
 def _row_to_std(row: aiosqlite.Row) -> ShortTermDesire:
@@ -496,6 +499,7 @@ def _parse_goal(raw: str | None) -> Goal | None:
         action=GoalAction(data["action"]),
         count=data["count"],
         topic=data.get("topic"),
+        completion_condition=data.get("completion_condition"),
     )
 
 

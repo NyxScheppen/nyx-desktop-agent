@@ -18,6 +18,7 @@ import tempfile
 import threading
 import time
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from io import BytesIO
 from unittest.mock import patch
 from uuid import uuid4
@@ -33,7 +34,8 @@ from nyx import db
 from nyx.api.routes import build_host_app
 from nyx.app_context import _Host
 from nyx.config import Config
-from nyx.enums import EventType, Source
+from nyx.enums import EventType, Source, TickType
+from nyx.runtime import root_event
 from nyx.types import Event, LLMOutput, Tool
 from nyx.enums import InteractionKind
 
@@ -63,6 +65,7 @@ class Model:
         self.mode, self.pause, self.folder = mode, pause, folder
         self.entered, self.release = asyncio.Event(), asyncio.Event()
         self.calls, self.effects = [], []
+        self.reply_decisions = {}
 
     def fork(self):
         return self
@@ -84,7 +87,11 @@ class Model:
         self.calls.append((output_type, correlation_id, messages))
         await self.gate(output_type)
         calls = []
-        if output_type == "reason":
+        if output_type == "reply_disposition":
+            decision_input = json.loads(messages[-1]["content"])
+            key = (decision_input["message"], decision_input["reconsider"])
+            content = {"decision": self.reply_decisions.get(key, "reply")}
+        elif output_type == "reason":
             action = "tools" if self.mode in ("effect", "retry", "revoke") and "[工作摘要" not in messages[-1]["content"] else "answer"
             content = {"summary": "复核当前输入及已发生的动作。", "next_action": action}
         elif output_type == "plan":
@@ -254,14 +261,103 @@ async def stream(client):
             await asyncio.gather(reader, return_exceptions=True)
 
 
-async def terminal(queue, root, timeout=15):
+async def chat_event(queue, root, types, timeout=15):
     async def wait():
         while True:
             kind, value, cursor = await queue.get()
-            if kind in ("speak", "ask") and value["correlation_id"] == root:
+            if kind in types and value["correlation_id"] == root:
                 assert cursor
                 return value
     return await asyncio.wait_for(wait(), timeout)
+
+
+async def terminal(queue, root, timeout=15):
+    return await chat_event(queue, root, ("speak", "ask"), timeout)
+
+
+async def expression_delivery(app, identity, consumer):
+    async def ready():
+        return await app.bus.has_effect(identity, f"expression.{consumer}")
+    await until(ready)
+
+
+async def reconsider(app):
+    tick = root_event(
+        EventType.CLOCK_TICK, {"tick_type": TickType.INITIATE_CHAT_CHECK.value},
+        Source.INTERNAL,
+    )
+    await app.bus.publish(tick)
+    await expression_delivery(app, tick.id, "initiate_chat_check")
+
+
+async def reply_disposition(folder, postgres):
+    note = "路边的梧桐叶落了，随手记一下。"
+    question = "以前你会给树取名字吗？"
+    model = Model()
+    model.reply_decisions.update({
+        (note, False): "recorded",
+        (question, False): "deferred",
+        (question, True): "deferred",
+    })
+
+    async def set_energy(app, energy):
+        get_state = app.inner_life.get_state
+
+        async def state():
+            return replace(await get_state(), energy=energy)
+        app.inner_life.get_state = state
+
+    async with fixture(folder, model, fast=True, postgres=postgres) as (app, client, _):
+        await set_energy(app, 5)
+        async with stream(client) as queue:
+            recorded = await send(client, note)
+            assert (await chat_event(queue, recorded, ("reply_disposition",)))["decision"] == "recorded"
+            deferred = await send(client, question)
+            assert (await chat_event(queue, deferred, ("reply_disposition",)))["decision"] == "deferred"
+            for identity in (recorded, deferred):
+                await expression_delivery(app, identity, "user_message")
+                archive = await app.memory._store.archived_conversation_turn(f"{identity}:user")
+                assert archive is not None and archive.raw_event_ids.count(f"{identity}:user") == 1
+                assert await app.memory._store.archived_conversation_turn(f"{identity}:nyx") is None
+                related = await app.bus.list_events(correlation_id=identity)
+                assert {event.type for event in related} == {
+                    EventType.USER_MESSAGE, EventType.REPLY_DISPOSITION,
+                }
+            assert (await client.get("/api/characters/nyx/chat/pending")).json()["items"] == []
+            assert not await app.initiative.busy()
+            await reconsider(app)
+            assert sum(kind == "reply_disposition" for kind, _, _ in model.calls) == 2
+            current = await send(client, "我们说说别的吧。")
+            await terminal(queue, current)
+            await settled(app, [current])
+
+    async with fixture(folder, model, fast=True, postgres=postgres) as (app, client, _):
+        await set_energy(app, 85)
+        await reconsider(app)
+        assert await app.bus.get_event(f"{deferred}:deferred-reply-ready") is None
+        assert any(
+            identity == deferred and "我们说说别的吧" in messages[-1]["content"]
+            and "当时搁下的私聊消息" in messages[0]["content"]
+            for kind, identity, messages in model.calls if kind == "reply_disposition"
+        )
+        model.reply_decisions[(question, True)] = "reply"
+        model.pause = "reply"
+        async with stream(client) as queue:
+            await reconsider(app)
+            await asyncio.wait_for(model.entered.wait(), 15)
+            next_input = await send(client, "补一句，院子门已经修好了。")
+            model.release.set()
+            delayed = await terminal(queue, deferred)
+            assert delayed["deferred_reply"] is True
+            assert delayed["reply_to_event_ids"] == [deferred]
+            await expression_delivery(app, f"{deferred}:deferred-reply-ready", "deferred_reply")
+            await terminal(queue, next_input)
+            await settled(app, [next_input])
+        await reconsider(app)
+        await settled(app, [deferred])
+        assert sum(kind == "reply" and identity == deferred for kind, identity, _ in model.calls) == 1
+        assert await app.memory._store.archived_conversation_turn(f"{recorded}:nyx") is None
+    report("reply-disposition", [recorded, deferred, current, next_input], backend="postgres" if postgres else "sqlite")
 
 
 async def settled(app, ids):
@@ -415,7 +511,8 @@ async def mixed_entry(folder, postgres):
                 third = await send(client, "再补一句", None)
                 host = app.host
                 await host.register(alice_package())
-                await host.start("alice", run=False)
+                with patch.object(host.llm, "fork", return_value=Model()):
+                    await host.start("alice", run=False)
                 other = Event(str(uuid4()), time.time(), Source.EXTERNAL, EventType.USER_MESSAGE,
                               {"message": "另一个角色", "discussion": None}, str(uuid4()))
                 await host.apps["alice"].bus.publish(other)
@@ -425,6 +522,8 @@ async def mixed_entry(folder, postgres):
                 assert len([e for e in await app.bus.list_events(event_type=EventType.USER_MESSAGE) if e.id == event.id]) == 1
                 assert await app.bus.get_event(other.id) is None
                 async def forwarded():
+                    if app.transport_task.done():
+                        app.transport_task.result()
                     return len(sent) >= 2
                 try:
                     await until(forwarded)
@@ -443,6 +542,40 @@ async def mixed_entry(folder, postgres):
                 await terminal(queue, supplement)
                 await settled(app, [supplement])
                 report("E10-oversized-root", ["onebot:123:8", supplement], groups=[["onebot:123:8"], [supplement]])
+                question = "你以前也会给松树取名字吗？"
+                model.reply_decisions[(question, False)] = "deferred"
+                payload.update(message_id=9, time=int(time.time()), message=question)
+                await push.put(payload)
+                qq_id = "onebot:123:9"
+                assert (await chat_event(queue, qq_id, ("reply_disposition",)))["decision"] == "deferred"
+                await expression_delivery(app, qq_id, "user_message")
+                async with app.database.lock:
+                    row = await (await app.database.conn.execute(
+                        "SELECT 1 FROM transport_outbox o JOIN event_log e ON e.id=o.event_id "
+                        "WHERE e.correlation_id=?", (qq_id,),
+                    )).fetchone()
+                    assert row is None
+                state = app.inner_life.get_state
+
+                async def energized():
+                    return replace(await state(), energy=85)
+                app.inner_life.get_state = energized
+                await reconsider(app)
+                delayed = await terminal(queue, qq_id)
+                assert delayed["reply_to_event_ids"] == [qq_id]
+                await expression_delivery(app, f"{qq_id}:deferred-reply-ready", "deferred_reply")
+
+                async def qq_delivered():
+                    async with app.database.lock:
+                        row = await (await app.database.conn.execute(
+                            "SELECT status FROM transport_outbox WHERE event_id=?",
+                            (delayed["event_id"],),
+                        )).fetchone()
+                    return row is not None and row["status"] == "sent"
+                await until(qq_delivered)
+                await reconsider(app)
+                await settled(app, [qq_id])
+                report("qq-deferred-reply", [qq_id])
 
 
 async def pending_recovery(folder, postgres):
@@ -685,6 +818,7 @@ async def main(args):
                                lengths=[3] if size <= 24000 else [2, 1], postgres=args.postgres)
             await mixed_entry(folder / "E10", args.postgres)
             await pending_recovery(folder / "E11", args.postgres)
+            await reply_disposition(folder / "disposition", args.postgres)
             await direct_and_legacy(folder / "E12", args.postgres)
             print(json.dumps({"result": "PASS", "real_browser": "NOT_RUN", "real_model": "NOT_RUN", "postgres": "PASS" if args.postgres else "NOT_RUN"}), flush=True)
         except BaseException:

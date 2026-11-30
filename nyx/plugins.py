@@ -46,6 +46,7 @@ from nyx.reading.store import ReadingStore
 from nyx.research import build_deep_research_tool
 from nyx.research.service import ResearchService
 from nyx.runtime import (
+    on_deferred_reply,
     on_desire_eval,
     on_initiate_chat_check,
     on_mutter_check,
@@ -833,6 +834,15 @@ def default_plugins() -> tuple[_Plugin, ...]:
                         "on_user_message",
                     ),
                     on_user_message,
+                ),
+                (
+                    RouteSpec(
+                        EventType.DEFERRED_REPLY_READY,
+                        "expression.deferred_reply",
+                        "expression",
+                        "on_deferred_reply",
+                    ),
+                    on_deferred_reply,
                 ),
                 (
                     RouteSpec(

@@ -124,6 +124,20 @@ class ExpressionInteractionStore:
                     )
                 ):
                     return _row_to_attempt(selected)
+                if (
+                    selected["kind"] == InteractionKind.INITIATE_CHAT.value
+                    and selected["status"] == InteractionStatus.ANSWERED.value
+                ):
+                    cursor = await self._db.conn.execute(
+                        "SELECT id FROM expression_interaction_attempt "
+                        "WHERE kind=? AND source_id=? AND status=? "
+                        "ORDER BY created_at DESC, id DESC LIMIT 1",
+                        (selected["kind"], selected["source_id"],
+                         InteractionStatus.WAITING.value),
+                    )
+                    continuation = await cursor.fetchone()
+                    if continuation is not None:
+                        target = continuation["id"]
             else:
                 cursor = await self._db.conn.execute(
                     "SELECT id FROM expression_interaction_attempt "
@@ -160,10 +174,11 @@ class ExpressionInteractionStore:
         async with self._operation() as should_commit:
             cursor = await self._db.conn.execute(
                 "SELECT id FROM expression_interaction_attempt "
-                "WHERE status = ? AND expires_at <= ? "
+                "WHERE (status = ? OR (status = ? AND answer_event_id IS NULL)) "
+                "AND expires_at <= ? "
                 "AND paused_at IS NULL "
                 "ORDER BY expires_at ASC, id ASC LIMIT 1",
-                (InteractionStatus.WAITING.value, now),
+                (InteractionStatus.WAITING.value, InteractionStatus.CLAIMED.value, now),
             )
             row = await cursor.fetchone()
             target = row["id"] if row is not None else None
@@ -171,11 +186,13 @@ class ExpressionInteractionStore:
                 return None
             cursor = await self._db.conn.execute(
                 "UPDATE expression_interaction_attempt SET status = ? "
-                "WHERE id = ? AND status = ?",
+                "WHERE id = ? AND (status = ? OR "
+                "(status = ? AND answer_event_id IS NULL))",
                 (
                     InteractionStatus.CLAIMED.value,
                     target,
                     InteractionStatus.WAITING.value,
+                    InteractionStatus.CLAIMED.value,
                 ),
             )
             if cursor.rowcount != 1:
@@ -219,16 +236,24 @@ class ExpressionInteractionStore:
             )
             return await cursor.fetchone() is not None
 
-    async def finish_expired(self, attempt_id: str) -> bool:
+    async def finish_expired(
+        self, attempt_id: str, reply_event_id: str | None = None
+    ) -> bool:
         async with self._operation() as should_commit:
+            owner = "answer_event_id IS NULL" if reply_event_id is None else (
+                "answer_event_id = ?"
+            )
+            params: tuple[str, ...] = (
+                InteractionStatus.EXPIRED.value, attempt_id,
+                InteractionStatus.CLAIMED.value,
+            )
+            if reply_event_id is not None:
+                params += (reply_event_id,)
             cursor = await self._db.conn.execute(
-                "UPDATE expression_interaction_attempt SET status = ? "
-                "WHERE id = ? AND status = ? AND answer_event_id IS NULL",
-                (
-                    InteractionStatus.EXPIRED.value,
-                    attempt_id,
-                    InteractionStatus.CLAIMED.value,
-                ),
+                "UPDATE expression_interaction_attempt SET status = ?, "
+                "answer_event_id = NULL "
+                f"WHERE id = ? AND status = ? AND {owner}",
+                params,
             )
             if should_commit:
                 await self._db.conn.commit()
@@ -264,8 +289,10 @@ class ExpressionInteractionStore:
         async with self._operation():
             cursor = await self._db.conn.execute(
                 "SELECT id, text, created_at, status, answer_event_id, "
-                "NULL AS legacy_content FROM expression_interaction_attempt "
-                "WHERE kind=? AND status!=? "
+                "NULL AS legacy_content FROM expression_interaction_attempt a "
+                "WHERE kind=? AND status!=? AND NOT EXISTS ("
+                "SELECT 1 FROM event_log r WHERE r.correlation_id=a.correlation_id "
+                "AND r.type IN ('speak', 'ask')) "
                 "UNION ALL SELECT e.id, NULL, e.timestamp, NULL, NULL, e.content "
                 "FROM event_log e WHERE e.type=? AND NOT EXISTS ("
                 "SELECT 1 FROM expression_interaction_attempt a "
@@ -297,6 +324,19 @@ class ExpressionInteractionStore:
             )
             rows = await cursor.fetchall()
         return [_row_to_attempt(row) for row in rows]
+
+    async def has_open_initiative(self) -> bool:
+        async with self._operation():
+            cursor = await self._db.conn.execute(
+                "SELECT 1 FROM expression_interaction_attempt WHERE kind=? "
+                "AND status IN (?, ?) LIMIT 1",
+                (
+                    InteractionKind.INITIATE_CHAT.value,
+                    InteractionStatus.WAITING.value,
+                    InteractionStatus.CLAIMED.value,
+                ),
+            )
+            return await cursor.fetchone() is not None
 
     async def pause(self, attempt_id: str, now: float) -> InteractionAttempt | None:
         async with self._operation() as should_commit:
@@ -377,8 +417,10 @@ class ExpressionInteractionStore:
     async def latest_created_at(self, kind: InteractionKind) -> float | None:
         async with self._operation():
             cursor = await self._db.conn.execute(
-                "SELECT created_at FROM expression_interaction_attempt "
-                "WHERE kind = ? AND status != ? "
+                "SELECT created_at FROM expression_interaction_attempt a "
+                "WHERE kind = ? AND status != ? AND NOT EXISTS ("
+                "SELECT 1 FROM event_log r WHERE r.correlation_id=a.correlation_id "
+                "AND r.type IN ('speak', 'ask')) "
                 "ORDER BY created_at DESC, id DESC LIMIT 1",
                 (kind.value, InteractionStatus.FAILED.value),
             )

@@ -12,6 +12,7 @@ import time
 from collections import deque
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any, Literal, NotRequired, TypedDict, cast
 
 from langchain_core.runnables import RunnableConfig
@@ -30,6 +31,7 @@ from nyx.expression.classifier import (
 from nyx.expression.prompt import (
     _READING_BLOCK_MAX_CHARS,
     DISCUSSION_USE_TOOLS_TASK,
+    REPLY_INTENT_GUIDANCE,
     RESPOND_TASK,
     RESPOND_TASK_CONTINUE,
     TOOL_REPLY_GUIDANCE,
@@ -43,11 +45,14 @@ from nyx.expression.prompt import (
     format_dialogue_time,
     format_prompt_time,
     select_prompt_segments,
+    select_reply_inner_topics,
+    visible_conversation_turns,
 )
 from nyx.expression.tool_facts import reply_recall_segment
 from nyx.expression.tool_pipeline import (
     ToolState,
     build_tool_graph,
+    calendar_page_result,
     project_tool_outputs,
     render_recalled_tool_segment,
     reply_execution_feedback,
@@ -56,16 +61,19 @@ from nyx.expression.tool_pipeline import _parse_plan as _parse_plan
 from nyx.inner_life.facade import InnerLifeFacade
 from nyx.llm.client import LlmClient
 from nyx.llm.validation import validated
+from nyx.memory.conversation_chunks import exclude_conversation_turns
 from nyx.memory.facade import MemoryFacade
 from nyx.memory.facts import is_fact_query
 from nyx.memory.segments import is_recollection_query
 from nyx.policy import policy
+from nyx.timezone import USER_TIMEZONE
 from nyx.tools.registry import ToolRegistry
 from nyx.types import (
     ActivityContext,
     ConversationSegment,
     CurrentState,
     Event,
+    InnerTopic,
     InteractionAttempt,
     LlmMessage,
     LLMOutput,
@@ -93,6 +101,7 @@ def _discussion(state: "ReplyState") -> bool:
 
 class ReplyState(TypedDict):
     input_mode: Literal["durable", "direct"]
+    deferred_reply: NotRequired[bool]
     input_events: list[Event]
     input_revision: int
     input_closed: bool
@@ -128,6 +137,9 @@ class ReplyState(TypedDict):
     correlation_id: str  # 本次 reply 溯源
     last_slow_at: float  # 上次慢通道时间（facade 维护，每 reply 入 state）
     tool_feedback: str
+    calendar_query: NotRequired[dict[str, object] | None]
+    calendar_page: NotRequired[dict[str, object] | None]
+    calendar_reply: NotRequired[str | None]
     reply_tool_facts: NotRequired[bool]
     tool_outputs: list[str]  # use_tools 查到的工具结果（慢通道专属）
     tool_recall_candidates: list[tuple[str, str]]
@@ -158,6 +170,9 @@ class ReplyDeps:
     has_pending_reply_inputs: Callable[[list[str], str | None], Awaitable[bool]]
     checkpointer: BaseCheckpointSaver[str] | None = None
     book_title: Callable[[str], Awaitable[str | None]] | None = None
+    previous_calendar_page: (
+        Callable[[], Awaitable[dict[str, object] | None]] | None
+    ) = None
 
 
 _LOGGER = logging.getLogger(__name__)
@@ -319,6 +334,13 @@ def build_reply_graph(deps: ReplyDeps) -> CompiledStateGraph[ReplyState]:
             if part
         )
 
+    def inner_topics(state: ReplyState) -> list[InnerTopic] | None:
+        if _discussion(state):
+            return None
+        return select_reply_inner_topics(
+            state["state"].inner_document, state["message"], state["context"]
+        )
+
     async def search_facts(query: str) -> list[MemoryFact]:
         method = getattr(deps.memory, "search_facts", None)
         if not callable(method):
@@ -362,7 +384,30 @@ def build_reply_graph(deps: ReplyDeps) -> CompiledStateGraph[ReplyState]:
             if deps.checkpointer is not None
             else None
         )
-        if saved is not None or _discussion(state) or calendar_followup(state):
+        message = state["message"]
+        calendar_query: dict[str, object] | None = None
+        if not _discussion(state) and state["annotation"] is None:
+            all_events = policy(
+                "initiative", "calendar_tools.list_all_request", re.Pattern[str],
+            )
+            today_events = policy(
+                "initiative", "calendar_tools.list_today_request", re.Pattern[str],
+            )
+            if all_events.fullmatch(message):
+                calendar_query = {}
+            elif today_events.fullmatch(message):
+                today = datetime.fromtimestamp(
+                    state["sampled_at"], USER_TIMEZONE,
+                ).date()
+                calendar_query = {"day": today.isoformat()}
+            elif deps.previous_calendar_page is not None and policy(
+                "initiative", "calendar_tools.paging_followup", re.Pattern[str],
+            ).fullmatch(message):
+                calendar_query = await deps.previous_calendar_page()
+        if (
+            saved is not None or _discussion(state)
+            or calendar_query is not None or calendar_followup(state)
+        ):
             mode = ContextMode.SLOW
         else:
             mode = classify_channel(
@@ -372,7 +417,7 @@ def build_reply_graph(deps: ReplyDeps) -> CompiledStateGraph[ReplyState]:
                 state["last_slow_at"],
                 deps.config.slow_threshold,
             )
-        return {"mode": mode}
+        return {"mode": mode, "calendar_query": calendar_query}
 
     async def assemble(state: ReplyState) -> dict[str, Any]:
         # 快慢通道共用有界对话召回；工具、经验和自我叙事仍只在慢通道。
@@ -410,24 +455,18 @@ def build_reply_graph(deps: ReplyDeps) -> CompiledStateGraph[ReplyState]:
                 segments = await segment_fn(
                     query, policy("expression", "pipeline.segment_recall_limit", int)
                 )
-                context_text = "\n".join(
-                    (
-                        policy("expression", "pipeline.copy.embedded_text", str)
-                        if item.role == "user"
-                        else policy("expression", "pipeline.copy.embedded_text_2", str)
-                    )
-                    + "："
-                    + item.content
-                    for item in context
-                )
-                recalled_segments = select_prompt_segments(
-                    [
-                        segment
-                        for segment in segments
-                        if segment.raw_content
-                        and segment.raw_content not in context_text
-                    ]
-                )
+                visible_turns = visible_conversation_turns(context)
+                visible_turns.update({
+                    f"{event.id}:user": event.content["message"]
+                    for event in state["input_events"]
+                })
+                excerpts: list[ConversationSegment] = []
+                for segment in segments:
+                    if segment.raw_content:
+                        excerpt = exclude_conversation_turns(segment, visible_turns)
+                        if excerpt is not None:
+                            excerpts.append(excerpt)
+                recalled_segments = select_prompt_segments(excerpts)
             except Exception:
                 _LOGGER.exception(
                     policy("expression", "pipeline.copy.assemble_text", str)
@@ -485,6 +524,7 @@ def build_reply_graph(deps: ReplyDeps) -> CompiledStateGraph[ReplyState]:
                             intent=state["intent"],
                             temporal_context=state["temporal_context"],
                             activity_context=state["activity_context"],
+                            inner_topics=inner_topics(state),
                             discussion_fragment=(
                                 state["skill"].system_fragment
                                 if state["skill"]
@@ -585,12 +625,16 @@ def build_reply_graph(deps: ReplyDeps) -> CompiledStateGraph[ReplyState]:
             ]
         )
         answered = state["answered_attempt"]
+        calendar_query = state.get("calendar_query")
         update: dict[str, Any] = {
             "input_event_ids": [e.id for e in state["input_events"]],
             "input_revision": state["input_revision"],
             "input_closed": state["input_closed"],
             "answered_attempt_id": answered.id if answered else None,
-            "allow_new_actions": state["next_action"] == "tools" and bool(schemas),
+            "allow_new_actions": bool(schemas) and (
+                state["next_action"] == "tools" or calendar_query is not None
+            ),
+            "calendar_query": calendar_query,
             "query": state["retrieval_query"],
             "system": build_system_prompt(
                 deps.canon,
@@ -603,6 +647,7 @@ def build_reply_graph(deps: ReplyDeps) -> CompiledStateGraph[ReplyState]:
                 discussion_fragment=skill.system_fragment if skill else None,
                 temporal_context=state["temporal_context"],
                 activity_context=state["activity_context"],
+                inner_topics=inner_topics(state),
             ),
             "user": user_prompt(state),
             "task": (
@@ -616,6 +661,8 @@ def build_reply_graph(deps: ReplyDeps) -> CompiledStateGraph[ReplyState]:
                 )
                 + "\n"
                 + policy("initiative", "calendar_tools.instructions", str)
+                + "\n"
+                + policy("initiative", "calendar_tools.list_instructions", str)
             ),
             "schemas": schemas,
         }
@@ -628,6 +675,7 @@ def build_reply_graph(deps: ReplyDeps) -> CompiledStateGraph[ReplyState]:
                         "input_closed",
                         "schemas",
                         "allow_new_actions",
+                        "calendar_query",
                     )
                 )
                 and snapshot.values.get("exit_reason") != "input_pending"
@@ -668,11 +716,14 @@ def build_reply_graph(deps: ReplyDeps) -> CompiledStateGraph[ReplyState]:
             result = await tool_graph.ainvoke(initial, config, durability="sync")
         saved = cast(ToolState, result)
         feedback = reply_execution_feedback(saved)
+        next_page, calendar_reply = await calendar_page_result(saved, deps.tools)
         return {
             "tool_outputs": await project_tool_outputs(
                 saved, deps.tools, book_title=deps.book_title, feedback=feedback,
             ),
             "tool_feedback": feedback,
+            "calendar_page": next_page,
+            "calendar_reply": calendar_reply,
             "reply_tool_facts": True,
             "tool_recall_candidates": list(saved["recall_candidates"].items()),
             "tool_exit_reason": saved.get("exit_reason", "complete"),
@@ -682,6 +733,17 @@ def build_reply_graph(deps: ReplyDeps) -> CompiledStateGraph[ReplyState]:
     async def respond(state: ReplyState) -> dict[str, Any]:
         if await pending(state):
             return {"needs_refresh": True}
+        if state.get("calendar_query") is not None:
+            body = state.get("calendar_reply") or policy(
+                "expression", "tool_pipeline.reply.calendar.failed", str,
+            )
+            return {
+                "think": [],
+                "speak": [body],
+                "draft_revision": state["input_revision"],
+                "draft_event_ids": [e.id for e in state["input_events"]],
+                "needs_continuation": False,
+            }
         skill = state.get("skill")
         memories = (
             await search_lessons(state["retrieval_query"], state)
@@ -702,6 +764,7 @@ def build_reply_graph(deps: ReplyDeps) -> CompiledStateGraph[ReplyState]:
             discussion_fragment=skill.system_fragment if skill else None,
             temporal_context=state["temporal_context"],
             activity_context=state["activity_context"],
+            inner_topics=inner_topics(state),
         )
         if state["tool_outputs"] or state.get("tool_feedback"):
             system += "\n\n" + TOOL_REPLY_GUIDANCE
@@ -709,7 +772,7 @@ def build_reply_graph(deps: ReplyDeps) -> CompiledStateGraph[ReplyState]:
         # 前几轮 think/speak（等长）
         prior = _rounds_block(state["think"], state["speak"], state["round_times"])
         task = RESPOND_TASK_CONTINUE if state["speak"] else RESPOND_TASK
-        user = "\n".join(p for p in (prior, user, task) if p)
+        user = "\n".join(p for p in (prior, user, REPLY_INTENT_GUIDANCE, task) if p)
         think, speak, needs_continuation = (
             "",
             policy("expression", "pipeline.copy.respond_text", str),
@@ -813,7 +876,10 @@ def build_reply_graph(deps: ReplyDeps) -> CompiledStateGraph[ReplyState]:
         }
 
     def should_ask(state: ReplyState) -> dict[str, Any]:
-        question = not state["fallback"] and _is_question(state["speak"][-1])
+        question = (
+            state.get("calendar_query") is None
+            and not state["fallback"] and _is_question(state["speak"][-1])
+        )
         return {
             "ask": "\n".join(state["speak"]) if question else None,
             "round": state["round"] + 1,
@@ -837,6 +903,8 @@ def build_reply_graph(deps: ReplyDeps) -> CompiledStateGraph[ReplyState]:
             return "finalize_reply"
         if state["mode"] is ContextMode.FAST:
             return "respond"
+        if state.get("calendar_query") is not None:
+            return "use_tools" if state["next_action"] != "after_tools" else "respond"
         return (
             "reason_step"
             if (

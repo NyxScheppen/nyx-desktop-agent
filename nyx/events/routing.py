@@ -46,6 +46,12 @@ ROUTE_SPECS: tuple[RouteSpec, ...] = (
         "on_user_message",
     ),
     RouteSpec(
+        EventType.DEFERRED_REPLY_READY,
+        "expression.deferred_reply",
+        "expression",
+        "on_deferred_reply",
+    ),
+    RouteSpec(
         EventType.OBSERVATION_STATE,
         "inner_life.observation_state",
         "inner_life",

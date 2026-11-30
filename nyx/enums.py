@@ -8,6 +8,8 @@ class EventType(StrEnum):
     OBSERVATION_STATE = "observation_state"  # 观察状态
     SPEAK = "speak"                        # 说出来
     ASK = "ask"                            # 问用户
+    REPLY_DISPOSITION = "reply_disposition"  # 本次等待结束，保留用户原文
+    DEFERRED_REPLY_READY = "deferred_reply_ready"  # 已决定补回，进入持久投递
     THINK = "think"                        # 内心话（仅日志，不路由）
     MUTTER = "mutter"                      # 碎碎念
     INITIATE_CHAT = "initiate_chat"        # 搭话
@@ -201,6 +203,8 @@ class GoalAction(StrEnum):
     READ = "read"
     WRITE = "write"
     OBSERVE = "observe"
+    CONVERSE = "converse"
+    REST = "rest"
 
 
 class BoundaryResult(StrEnum):          # 陪读章末/整本读完判定

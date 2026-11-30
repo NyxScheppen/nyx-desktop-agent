@@ -61,6 +61,35 @@ def _text(row: dict[str, object], key: str) -> str:
     return value if isinstance(value, str) and value.strip() else ""
 
 
+def calendar_list_facts(result: object) -> tuple[str, list[str]]:
+    if not isinstance(result, dict):
+        return "", []
+    page = cast(dict[str, object], result)
+    rows = list(_rows(page.get("events")))
+    if not rows:
+        detail = _text(page, "detail")
+        return "", [detail] if detail else []
+
+    count = page.get("match_count")
+    offset = page.get("offset", 0)
+    if not isinstance(count, int) or not isinstance(offset, int):
+        return "", []
+    copy = policy("expression", "tool_pipeline.reply.calendar", dict[str, str])
+    last = offset + len(rows)
+    header = copy["page"].format(count=count, first=offset + 1, last=last)
+    if last < count:
+        header += copy["next"].format(number=last + 1)
+    facts = [
+        copy["item"].format(
+            start=_text(row, "start"), end=_text(row, "end"), title=_text(row, "title"),
+            completed=copy["completed"] if row.get("completed") else "",
+            remind=copy["remind"] if row.get("remind") else "",
+        )
+        for row in rows
+    ]
+    return header, facts
+
+
 async def schedule_facts(
     name: str,
     args: dict[str, Any],

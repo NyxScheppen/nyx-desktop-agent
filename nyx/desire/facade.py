@@ -76,9 +76,11 @@ class DesireFacade:
         event_id: str | None = None,
         *,
         initiative_ref: str | None = None,
+        initiative_evidence: str | None = None,
     ) -> list[ShortTermDesire]:
         return await self._lifecycle.run_eval(
-            energy, event_id=event_id, initiative_ref=initiative_ref
+            energy, event_id=event_id, initiative_ref=initiative_ref,
+            initiative_evidence=initiative_evidence,
         )
 
     async def pressure_creation(self, delta: float) -> None:
@@ -124,6 +126,15 @@ class DesireFacade:
 
     async def expire(self, desire_id: str) -> None:
         await self._lifecycle.expire(desire_id)
+
+    async def get_desire(self, desire_id: str) -> ShortTermDesire | None:
+        return await self._store.get_desire(desire_id)
+
+    async def satisfy_in_transaction(self, desire_id: str) -> Event | None:
+        return await self._lifecycle.satisfy_in_transaction(desire_id, True)
+
+    async def expire_in_transaction(self, desire_id: str) -> Event | None:
+        return await self._lifecycle.expire_in_transaction(desire_id)
 
     async def finish_attempt_in_transaction(self, desire_id: str) -> None:
         await self._lifecycle.finish_attempt(desire_id, in_transaction=True)

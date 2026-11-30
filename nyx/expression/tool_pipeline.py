@@ -31,6 +31,7 @@ from nyx.expression.prompt import (
     tool_reply_material_budget,
 )
 from nyx.expression.tool_facts import (
+    calendar_list_facts,
     is_schedule_tool,
     schedule_facts,
     schedule_failure,
@@ -64,6 +65,7 @@ class ToolState(TypedDict):
     allow_new_actions: NotRequired[bool]
     exit_reason: NotRequired[str]
     input_update: NotRequired[dict[str, Any] | None]
+    calendar_query: NotRequired[dict[str, object] | None]
     correlation_id: str
     query: str
     system: str
@@ -296,6 +298,30 @@ async def project_tool_outputs(
     return outputs
 
 
+async def calendar_page_result(
+    state: ToolState, registry: ToolRegistry,
+) -> tuple[dict[str, object] | None, str | None]:
+    # A lookup used to find the target of an edit is not a page shown to the user.
+    if not state["records"] or any(
+        record["name"] != "list_calendar_events" for record in state["records"].values()
+    ):
+        return None, None
+    record = next(reversed(state["records"].values()))
+    if record["status"] != "success":
+        return None, None
+    receipt = await registry.get_execution(record["log_id"])
+    if receipt is None or receipt["status"] != "success":
+        return None, None
+    result = json.loads(receipt["result_json"])
+    cursor = result.get("cursor")
+    next_page = {**record["args"], **cursor} if cursor is not None else None
+    heading, facts = calendar_list_facts(result)
+    body = "\n".join([heading, *(f"- {fact}" for fact in facts)]) if heading else (
+        "\n".join(facts)
+    )
+    return next_page, body or None
+
+
 async def _project_reply_facts(
     state: ToolState,
     registry: ToolRegistry,
@@ -365,6 +391,9 @@ async def _facts_for_record(
         result = json.loads(saved["result_json"])
     if scheduled:
         header, facts = await schedule_facts(name, record["args"], result, book_title)
+        return header, facts or [missing]
+    if name == "list_calendar_events":
+        header, facts = calendar_list_facts(result)
         return header, facts or [missing]
     if (facts := source_facts(name, result, _MATERIAL_ITEM_MAX_CHARS)) is not None:
         return "", facts or [missing]
@@ -460,7 +489,7 @@ def build_tool_graph(deps: "ReplyDeps") -> CompiledStateGraph[ToolState]:
             or any(r["status"] == "uncertain" for r in state["records"].values())
         ):
             return "complete"
-        return "plan"
+        return "decide" if state.get("calendar_query") is not None else "plan"
 
     async def plan(state: ToolState) -> dict[str, Any]:
         system = state["system"]
@@ -524,6 +553,11 @@ def build_tool_graph(deps: "ReplyDeps") -> CompiledStateGraph[ToolState]:
         }
 
     async def decide(state: ToolState) -> dict[str, Any]:
+        if (args := state.get("calendar_query")) is not None:
+            return {
+                "calls": [{"name": "list_calendar_events", "args": args}], "cursor": 0,
+                "rounds": state["rounds"] + 1,
+            }
         # Older checkpoints may resume directly at this node after exhaustion.
         if _needs_plan_review(state):
             return {"calls": []}
@@ -870,8 +904,8 @@ def build_tool_graph(deps: "ReplyDeps") -> CompiledStateGraph[ToolState]:
         feedback = execution_feedback({**state, "records": records})
         before = _tool_outputs_block(outputs, feedback)
         after = _tool_outputs_block([*outputs, rendered], feedback)
-        # The final reply budgets schedule facts separately from planner text.
-        if after != before or is_schedule_tool(name):
+        # Calendar and interaction facts are budgeted item by item for the reply.
+        if after != before or is_schedule_tool(name) or name == "list_calendar_events":
             outputs.append(rendered)
             if status != "skipped":
                 await deps.tools.mark_adopted(pending["log_id"])
@@ -905,6 +939,8 @@ def build_tool_graph(deps: "ReplyDeps") -> CompiledStateGraph[ToolState]:
             return "yield_input"
         if state["pending"] is not None:
             return "begin_attempt"
+        if state.get("calendar_query") is not None:
+            return "complete"
         if state["replan_reason"] is not None:
             return "replan"
         if _needs_plan_review(state):

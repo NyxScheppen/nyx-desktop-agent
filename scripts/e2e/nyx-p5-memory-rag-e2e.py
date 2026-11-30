@@ -17,6 +17,7 @@ import tempfile
 from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
+from time import time
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
@@ -33,6 +34,7 @@ from nyx.memory.embedding import build_embed
 from nyx.memory.facts import USER_TIMEZONE, FactCandidate, MemoryFactStore
 from nyx.memory.segments import append_turn, search_segments
 from nyx.memory.store import MemoryStore
+from nyx.types import Message  # noqa: E402
 
 support = runpy.run_path(str(Path(__file__).with_name("nyx-p5-conversation-e2e.py")))
 
@@ -413,6 +415,63 @@ async def host_path(folder, real_model, postgres=False):
         print("PASS: traced selection/injection and role-scoped status/rebuild/CAS revision/delete HTTP paths")
 
 
+async def reply_context(folder, postgres=False):
+    model = Model()
+    async with support["fixture"](
+        folder, model, fast=True, run_bus=False, postgres=postgres,
+    ) as (app, _, _port):
+        memory = app.memory
+        memory._embed = controlled_embed
+        original = "我们约好在白鹭书店碰面，接头口令是雨后的蓝风铃。"
+        recent = "白鹭书店那次碰面的安排照旧。"
+        await memory.append_conversation_turn("older-meet:user", original)
+        await memory.append_conversation_turn("last-reply:nyx", recent)
+        app.expression._history.append(Message(
+            "nyx", recent, time(), event_id="terminal-event",
+            archive_id="last-reply:nyx",
+        ))
+        await app.expression.reply(
+            "我们之前约好在哪里碰面，接头口令是什么？",
+            "reply-context", discussion=False,
+        )
+        system, prompt = [
+            message["content"]
+            for kind, identity, messages in model.calls
+            if kind == "reply" and identity == "reply-context"
+            for message in messages
+        ]
+        assert "\n[当前内在文档]\n" not in system
+        assert prompt.count(recent) == 1 and original in prompt
+        history_at = prompt.index("[对话历史]")
+        assert prompt.index(original) < history_at < prompt.index(recent)
+
+        source = await memory._store.archived_conversation_turn("last-reply:nyx")
+        assert source is not None
+        correction = "白鹭书店的见面安排已取消。"
+        await memory._store.revise_conversation_segment(
+            source.id, source.raw_content.replace(recent, correction),
+            hashlib.sha256(source.raw_content.encode()).hexdigest(),
+        )
+        await app.expression.reply(
+            "还记得白鹭书店的碰面安排吗？", "reply-archive-edit", discussion=False,
+        )
+        prompt = next(
+            messages[-1]["content"] for kind, identity, messages in model.calls
+            if kind == "reply" and identity == "reply-archive-edit"
+        )
+        assert correction in prompt.partition("[对话历史]")[0]
+
+        await app.expression.reply(
+            "你怎么理解表达与靠近？", "reply-inner-topic", discussion=False,
+        )
+        system = next(
+            messages[0]["content"] for kind, identity, messages in model.calls
+            if kind == "reply" and identity == "reply-inner-topic"
+        )
+        assert "### 表达与靠近" in system and "### 文字与感受" not in system
+        print("PASS: reply deduplicates archived turns by ID and selects inner topics")
+
+
 async def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--real-model", action="store_true")
@@ -433,6 +492,7 @@ async def main():
             os.environ["NYX_DATABASE_URL"] = postgres_url
         await lifecycle(folder, args.postgres)
         await host_path(folder / "host", args.real_model, args.postgres)
+        await reply_context(folder / "reply-context", args.postgres)
     print("PASS: conversation RAG acceptance (" + ("PostgreSQL" if args.postgres else "SQLite") + "; " + ("real encoder/reply LLM" if args.real_model else "controlled models") + ")")
 
 

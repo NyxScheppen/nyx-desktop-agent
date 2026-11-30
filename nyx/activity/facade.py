@@ -587,7 +587,7 @@ class ActivityFacade:
                 ),
             }
         if t is ActivityType.REST:
-            return {}
+            return {"rested": True}
         raise ValueError(
             policy("activity", "facade.templates.run_activity_text", str).format(p0=t)
         )

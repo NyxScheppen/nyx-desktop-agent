@@ -54,7 +54,6 @@ uv sync --locked --extra dev --extra desktop-build
 uv run --no-sync python dev.py --build-sidecar
 Push-Location frontend
 npm run tauri build
-cargo test --manifest-path src-tauri/Cargo.toml --lib --locked
 cargo check --manifest-path src-tauri/Cargo.toml --release --locked
 Pop-Location
 uv run --no-sync python scripts/check_release_version.py

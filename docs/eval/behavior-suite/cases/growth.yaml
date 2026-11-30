@@ -36,7 +36,7 @@ defaults:
     support: manual_protocol_needs_adapter
     reuse_candidates:
     - scripts/e2e/nyx-p4-acceptance.py
-    - tests/test_behavior_pipeline.py
+    - scripts/e2e/nyx-p5-companion-continuity-e2e.py
     limitation: 这些是可人工执行的场景协议；现有命令不读取本 YAML。复用候选仅提供路径或屏障能力，不代表覆盖本文件全部断言。
   grading:
     hard: 逐项对照 must/must_not，引用实际证据；缺证据不能判通过。

@@ -25,8 +25,8 @@
 
 - 以路径分析和实际行为评测为主：沿触发入口、受理、状态变化、事件、消费者、持久结果和界面检查完整路径；只补与本次风险相关的失败与恢复场景。
 - 改 prompt、策略或角色行为时用真实模型评测效果；mock 主要证明流程接通，不能证明模型理解或回答质量。
-- 优先复用已有回归与 E2E 驱动。单元测试非必要不增加；仅在关键纯逻辑或稳定回归用例确有价值时补充，不设每方法/API 配额，不写复制实现或声明的测试。
-- 保留现有测试，按影响范围选用；不维护测试文件索引和数量快照。不要为凑覆盖率机械新增单测。
+- 自动化回归通过 `scripts/run_e2e.py` 执行。日常按影响范围选已有场景，需要新增时覆盖真实入口、持久结果或用户可观察的结果。
+- 发布默认跑全部受控场景。前端交互用真实页面确认。真实模型、外部平台和原生端的验收按涉及范围执行。
 - 验证生成的探针、日志、截图、报告、覆盖数据和临时数据库使用临时目录，成功或失败结束后自动清理，不在仓库保留 `artifacts/`。需要归档时仅记录必要结论；正式构建制品按打包流程保留。
 - 未执行、缺环境或失败要如实标记，不能用历史通过记录代替本次结果。纯文档修改检查链接、引用和差异即可。
 
@@ -35,8 +35,8 @@
 ```powershell
 uv sync --locked --extra dev
 uv run --no-sync python -m scripts.check_policy
-uv run --no-sync python -m ruff check nyx/ tests/ scripts/
-uv run --no-sync python -m pyright nyx/ tests/ scripts/
+uv run --no-sync python -m ruff check nyx/ scripts/
+uv run --no-sync python -m pyright nyx/ scripts/
 ```
 
 ```powershell

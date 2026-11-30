@@ -390,7 +390,6 @@ def main() -> None:
             "jax",
             "matplotlib",
             "IPython",
-            "pytest",
             "torch",
             "transformers",
             "sentence_transformers",

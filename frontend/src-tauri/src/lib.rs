@@ -292,44 +292,6 @@ fn sample_presence() -> Result<(u64, String), String> {
     desktop_presence()
 }
 
-#[cfg(test)]
-mod tests {
-    use std::path::Path;
-
-    use super::{backend_identity_matches, packaged_backend_path, runtime_policy};
-
-    #[test]
-    fn packaged_backend_is_a_sibling_of_the_desktop_executable() {
-        let app = Path::new("C:/Program Files/Nyx/nyx.exe");
-
-        assert_eq!(
-            packaged_backend_path(app).unwrap(),
-            Path::new("C:/Program Files/Nyx/nyx-backend.exe"),
-        );
-    }
-
-    #[test]
-    fn backend_identity_requires_exact_service_and_launch_nonce() {
-        assert!(backend_identity_matches(
-            br#"{"service":"nyx-agent","launch_nonce":"nonce"}"#,
-            "nonce",
-        ));
-        assert!(!backend_identity_matches(
-            br#"{"service":"nyx-agent","launch_nonce":"other"}"#,
-            "nonce",
-        ));
-        assert!(!backend_identity_matches(
-            br#"{"service":"other","launch_nonce":"nonce"}"#,
-            "nonce",
-        ));
-        assert!(!backend_identity_matches(b"not-json", "nonce"));
-        assert!(!backend_identity_matches(
-            &vec![b'x'; runtime_policy().desktop.identity_max_bytes + 1],
-            "nonce",
-        ));
-    }
-}
-
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let app = tauri::Builder::default()

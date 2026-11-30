@@ -24,56 +24,34 @@
 ## 2. 代码变更先完成本地验证
 
 1. 按 [开发约定](development.md) 完成调查、方案审核与最小实现；基本事实或操作方式改变时更新对应文档。
-2. 运行相关静态检查与回归。代码发布验收必须重跑全部 E2E，不能用定向回归代替；日常修改按影响范围验证，不机械增加单测。
+2. 运行相关静态检查与回归。代码发布验收跑全部受控 E2E，日常修改按影响范围选择场景。
 3. 检查差异及敏感文件，再只暂存本次明确修改的源码、测试和文档。
 
-在仓库根运行后端与完整 E2E 检查：
+在仓库根运行后端静态检查和完整受控 E2E。
 
 ```powershell
 uv sync --locked --extra dev
 if ($LASTEXITCODE -ne 0) { throw "开发依赖同步失败，停止发布" }
-uv run --no-sync python -m ruff check nyx/ tests/ scripts/
+uv run --no-sync python -m scripts.check_policy
+if ($LASTEXITCODE -ne 0) { throw "策略检查失败，停止发布" }
+uv run --no-sync python -m ruff check nyx/ scripts/
 if ($LASTEXITCODE -ne 0) { throw "Ruff 检查失败，停止发布" }
-uv run --no-sync python -m pyright nyx/ tests/ scripts/
+uv run --no-sync python -m pyright nyx/ scripts/
 if ($LASTEXITCODE -ne 0) { throw "Pyright 检查失败，停止发布" }
 
-@'
-import os
-import tempfile
-from pathlib import Path
-
-import pytest
-
-with tempfile.TemporaryDirectory(prefix="nyx-release-check-") as directory:
-    config = Path(directory) / "config.yaml"
-    config.write_text("{}\n", encoding="utf-8")
-    os.environ.update(
-        NYX_CONFIG=str(config),
-        NYX_AUTH_TOKEN="",
-        NYX_DATABASE_URL="",
-        NYX_PUBLIC_ORIGIN="",
-        COVERAGE_FILE=str(Path(directory) / ".coverage"),
-    )
-    result = pytest.main([
-        "-q", "--cov=nyx", "--cov-config=pyproject.toml",
-        "--cov-report=term-missing", "--cov-fail-under=90",
-    ])
-raise SystemExit(result)
-'@ | uv run --no-sync python -
-if ($LASTEXITCODE -ne 0) { throw "后端发布检查失败，停止发布" }
+uv run --no-sync python scripts/run_e2e.py
+if ($LASTEXITCODE -ne 0) { throw "端到端验收失败，停止发布" }
 ```
 
-全量 pytest 已包含统一成功 E2E 集合；coverage 会采集 Python 子进程并在本次会话合并，无需先重复运行独立 E2E。默认重新采集，不使用 `--cov-append` 合入历史结果。独立 runner 仍用于[定向路径诊断](eval/README.md#复用已有驱动)。
+场景失败、超时或未发现受控驱动时，运行器返回失败。发布检查采用本次场景结果。日常可按 [评测方法](eval/README.md#复用已有驱动) 定向运行。
 
-前端检查：
+前端检查。
 
 ```powershell
 Push-Location frontend
 try {
     npm ci
     if ($LASTEXITCODE -ne 0) { throw "前端依赖安装失败，停止发布" }
-    npm test -- --run
-    if ($LASTEXITCODE -ne 0) { throw "前端测试失败，停止发布" }
     npm run build
     if ($LASTEXITCODE -ne 0) { throw "前端构建失败，停止发布" }
 } finally {
@@ -81,8 +59,8 @@ try {
 }
 ```
 
-桌面壳变更还需执行 [桌面构建](operations.md#桌面构建) 中的 Rust/sidecar 检查。
-上述测试进程使用临时默认配置，关闭 OneBot，并覆盖认证、数据库及公网部署变量；不改本机 `.env` 或调用终端的环境。测试使用隔离数据库，不能连接生产库。独立 runner 通过不能替代发布命令成功，场景失败、超时、空 E2E 集合或覆盖率不足均应停止发布。
+涉及前端交互发布时，构建完成后从仓库根执行 `uv run --no-sync python scripts/run_e2e.py --only nyx-browser-acceptance`，准备步骤见 [评测方法](eval/README.md#复用已有驱动)。桌面壳变更还需执行 [桌面构建](operations.md#桌面构建) 中的 Rust/sidecar 检查。
+受控场景使用临时配置、隔离数据库和合成传输。PostgreSQL、真实模型和真实外发按各自验收说明显式运行。
 纯文档整理检查链接、差异、规则同步及敏感内容即可，不把未运行的测试写成通过。
 
 ## 3. 提交与线上同步

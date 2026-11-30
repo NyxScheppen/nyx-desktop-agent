@@ -98,6 +98,7 @@ export default function MobileShell({ style, messages, now, renderPanel }: {
   function go(view: string, book?: string, page?: ReaderPage) {
     drawer.current?.close();
     window.location.hash = [view, book && encodeURIComponent(book), page].filter(Boolean).join("/");
+    setRoute(readRoute());
   }
 
   function open(id: string) {
@@ -115,15 +116,16 @@ export default function MobileShell({ style, messages, now, renderPanel }: {
     { name: copy.management, views: ["behavior", "eval", "settings"] },
   ];
   const active = route.view === "reader" ? "library" : route.view;
+  const reading = route.view === "reader" && !bookError && bookId === target;
 
   return (
     <main className="nyx-mobile" style={style}>
-      <header className="nyx-mobile__header">
+      {!reading && <header className="nyx-mobile__header">
         <button type="button" aria-label={copy.menu} onClick={() => drawer.current?.showModal()}>☰</button>
         <h1>{title}</h1>
         {route.view === "reader" &&
           <button type="button" onClick={() => go("chat")}>{copy.chat}</button>}
-      </header>
+      </header>}
       <div className="nyx-mobile__body">
         {route.view === "chat" && <section className="nyx-mobile__chat" aria-label={copy.chat}>
           <MessageList messages={messages} now={now} onOpenBook={open} />
@@ -136,7 +138,11 @@ export default function MobileShell({ style, messages, now, renderPanel }: {
             <button type="button" onClick={() => target && void openBook(target)}>{copy.retry}</button>
             <button type="button" onClick={() => go("library")}>{library}</button>
           </div>}
-          {!bookError && bookId === target && <ReaderView
+          {reading && <ReaderView
+            mobileTools={<>
+              <button type="button" onClick={() => drawer.current?.showModal()}>{copy.menu}</button>
+              <button type="button" onClick={() => go("chat")}>{copy.chat}</button>
+            </>}
             mobilePage={route.page ?? "reader"}
             onMobilePage={(page) => {
               if (page === "reader" && route.page) {

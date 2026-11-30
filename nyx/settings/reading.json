@@ -301,6 +301,19 @@
       "MIN_CATCHUP_SEC": 1,
       "MAX_CATCHUP_SEC": 30,
       "CATCHUP_REFRESH_FRACTION": 0.8
+    },
+    "mobileReader": {
+      "storage_key": "nyx.mobile-reader.typography",
+      "font_size_px": { "default": 18, "min": 14, "max": 28, "step": 1 },
+      "line_height": { "default": 1.85, "min": 1.35, "max": 2.45, "step": 0.05 },
+      "companion": {
+        "default_height_px": 215,
+        "min_height_px": 115,
+        "reader_min_height_px": 138,
+        "drag_threshold_px": 4,
+        "collapse_threshold_px": 35,
+        "keyboard_step_px": 24
+      }
     }
   },
   "limits": {
@@ -340,9 +353,13 @@
     "ReaderView": {
       "mobile_contents": "目录",
       "mobile_position": "尼克斯读到这里",
-      "mobile_name": "尼克斯",
       "mobile_loading": "正在加载目录…",
       "mobile_new_message": "有新的共读消息",
+      "mobile_font_size": "字号",
+      "mobile_line_height": "行距",
+      "mobile_expand_companion": "展开共读",
+      "mobile_collapse_companion": "收起共读",
+      "mobile_resize_companion": "拖动或用上下方向键调整高度",
       "text": "阅读中",
       "text_2": "她正在追上你",
       "text_3": "她在等你",
@@ -371,9 +388,11 @@
   },
   "templates": {
     "Mobile": {
-      "position": "{p0}读到第 {p1} 段",
+      "position": "读到第 {p0} 段",
+      "jump_to_position": "跳到{p0}读到的第 {p1} 段",
       "position_here": "{p0}读到这里",
-      "companion_empty": "和{p0}聊聊刚读到的内容",
+      "font_size": "{p0} px",
+      "line_height": "{p0} 倍",
       "companion_reply": "回复{p0}…"
     },
     "reader_progress": "第 {p0} / {p1} 段",

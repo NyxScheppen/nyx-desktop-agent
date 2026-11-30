@@ -1,4 +1,5 @@
 import frontendPolicy from "../../../nyx/settings/frontend.json";
+import readingPolicy from "../../../nyx/settings/reading.json";
 import { create } from "zustand";
 
 // 外观设置：纯前端 UI 状态，无后端契约。
@@ -21,6 +22,7 @@ const CIRCLE_COLOR_KEY = frontendPolicy.frontend.settingsStore.CIRCLE_COLOR_KEY;
 const AVATAR_POS_KEY = frontendPolicy.frontend.settingsStore.AVATAR_POS_KEY;
 const CIRCLE_SIZE_KEY = frontendPolicy.frontend.settingsStore.CIRCLE_SIZE_KEY;
 const LAYOUT_STYLE_KEY = frontendPolicy.frontend.settingsStore.LAYOUT_STYLE_KEY;
+const readerType = readingPolicy.frontend.mobileReader;
 
 function parseLayoutStyle(raw: string | null): LayoutStyle {
   return raw === "chronicle" ? "chronicle" : frontendPolicy.defaults.layout_style as LayoutStyle;
@@ -72,17 +74,43 @@ function removeLocal(key: string): void {
   }
 }
 
+type ReaderTypography = { fontSize: number; lineHeight: number };
+const defaultReaderTypography: ReaderTypography = {
+  fontSize: readerType.font_size_px.default,
+  lineHeight: readerType.line_height.default,
+};
+
+function readReaderTypography(): ReaderTypography {
+  const raw = readLocal(readerType.storage_key);
+  if (raw === null) return defaultReaderTypography;
+  try {
+    const value: unknown = JSON.parse(raw);
+    if (typeof value === "object" && value !== null &&
+      "fontSize" in value && typeof value.fontSize === "number" &&
+      value.fontSize >= readerType.font_size_px.min && value.fontSize <= readerType.font_size_px.max &&
+      "lineHeight" in value && typeof value.lineHeight === "number" &&
+      value.lineHeight >= readerType.line_height.min && value.lineHeight <= readerType.line_height.max) {
+      return { fontSize: value.fontSize, lineHeight: value.lineHeight };
+    }
+  } catch {
+    // 本地外观数据损坏时恢复默认值。
+  }
+  return defaultReaderTypography;
+}
+
 type SettingsState = {
   fontScale: FontScale;
   circleColor: string;
   circleSize: CircleSize;
   avatarPos: AvatarPos | null;
   layoutStyle: LayoutStyle;
+  readerTypography: ReaderTypography;
   setFontScale: (fontScale: FontScale) => void;
   setCircleColor: (circleColor: string) => void;
   setCircleSize: (circleSize: CircleSize) => void;
   setAvatarPos: (avatarPos: AvatarPos) => void;
   setLayoutStyle: (layoutStyle: LayoutStyle) => void;
+  setReaderTypography: (readerTypography: ReaderTypography) => void;
   reset: () => void;
 };
 
@@ -92,6 +120,7 @@ export const useSettingsStore = create<SettingsState>((set) => ({
   circleSize: parseCircleSize(readLocal(CIRCLE_SIZE_KEY)),
   avatarPos: parseAvatarPos(readLocal(AVATAR_POS_KEY)),
   layoutStyle: parseLayoutStyle(readLocal(LAYOUT_STYLE_KEY)),
+  readerTypography: readReaderTypography(),
   setFontScale: (fontScale) => set({ fontScale }),
   setCircleColor: (circleColor) => {
     writeLocal(CIRCLE_COLOR_KEY, circleColor);
@@ -109,17 +138,23 @@ export const useSettingsStore = create<SettingsState>((set) => ({
     writeLocal(LAYOUT_STYLE_KEY, layoutStyle);
     set({ layoutStyle });
   },
+  setReaderTypography: (readerTypography) => {
+    writeLocal(readerType.storage_key, JSON.stringify(readerTypography));
+    set({ readerTypography });
+  },
   reset: () => {
     removeLocal(CIRCLE_COLOR_KEY);
     removeLocal(CIRCLE_SIZE_KEY);
     removeLocal(AVATAR_POS_KEY);
     removeLocal(LAYOUT_STYLE_KEY);
+    removeLocal(readerType.storage_key);
     set({
       fontScale: frontendPolicy.defaults.font_scale as FontScale,
       circleColor: DEFAULT_CIRCLE_COLOR,
       circleSize: DEFAULT_CIRCLE_SIZE,
       avatarPos: null,
       layoutStyle: frontendPolicy.defaults.layout_style as LayoutStyle,
+      readerTypography: defaultReaderTypography,
     });
   },
 }));

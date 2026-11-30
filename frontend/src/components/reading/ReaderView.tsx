@@ -7,10 +7,12 @@ import {
   Fragment,
   useCallback,
   useEffect,
+  useId,
   useLayoutEffect,
   useMemo,
   useRef,
   useState,
+  type CSSProperties,
   type ReactNode,
 } from "react";
 import {
@@ -19,6 +21,7 @@ import {
   useReaderStore,
 } from "../../stores/readerStore";
 import { useCharacterStore } from "../../stores/characterStore";
+import { useSettingsStore } from "../../stores/settingsStore";
 import type {
   Paragraph,
   ParagraphBlock,
@@ -28,6 +31,9 @@ import type {
 import Modal from "../layout/Modal";
 import NotePanel from "./NotePanel";
 import ReadingCompanion from "./ReadingCompanion";
+
+const readerCopy = readingPolicy.copy.ReaderView;
+const mobileType = readingPolicy.frontend.mobileReader;
 
 type SelectionDraft = {
   paragraphId: string;
@@ -41,8 +47,8 @@ type SelectionDraft = {
 type MarkPanel = "highlights" | "bookmarks" | null;
 export type ReaderPage = "reader" | "companion" | "contents" | "highlights" | "bookmarks" | "notes" | "new-note";
 
-function Contents({ bookId, total, onJump, onClose }: {
-  bookId: string; total: number; onJump: (index: number) => void; onClose: () => void;
+function Contents({ id, bookId, total, onJump }: {
+  id: string; bookId: string; total: number; onJump: (index: number) => void;
 }) {
   const [chapters, setChapters] = useState<Paragraph[]>([]);
   const [error, setError] = useState("");
@@ -66,15 +72,15 @@ function Contents({ bookId, total, onJump, onClose }: {
     });
     return () => { cancelled = true; };
   }, [bookId, total]);
-  return <Modal title={readingPolicy.copy.ReaderView.mobile_contents} onClose={onClose} page>
-    {loading && <p role="status">{readingPolicy.copy.ReaderView.mobile_loading}</p>}
+  return <nav id={id} className="reader-tools__menu reader-contents__menu" aria-label={readerCopy.mobile_contents}>
+    {loading && <p role="status">{readerCopy.mobile_loading}</p>}
     {error && <p role="alert">{error}</p>}
     <div className="nyx-mobile__contents">
       {chapters.map((chapter) => <button key={chapter.id} type="button" onClick={() => onJump(chapter.index)}>
         {chapter.text.split("\n", 1)[0]}
       </button>)}
     </div>
-  </Modal>;
+  </nav>;
 }
 
 function selectionRoot(node: Node | null): HTMLElement | null {
@@ -253,13 +259,14 @@ function ParagraphContent({
   );
 }
 
-export default function ReaderView({ mobilePage, onMobilePage, onCloseBook }: {
+export default function ReaderView({ mobilePage, onMobilePage, onCloseBook, mobileTools }: {
   mobilePage?: ReaderPage;
   onMobilePage?: (page: ReaderPage) => void;
   onCloseBook?: () => void;
+  mobileTools?: ReactNode;
 } = {}) {
   const mobile = mobilePage !== undefined;
-  const toolPage = mobile && mobilePage !== "reader" && mobilePage !== "companion";
+  const toolPage = mobile && mobilePage !== "reader" && mobilePage !== "companion" && mobilePage !== "contents";
   const name = useCharacterStore((state) => state.registry?.characters.find((item) => item.id === state.registry?.current_id)?.name);
   const bookId = useReaderStore((state) => state.bookId);
   const books = useReaderStore((state) => state.books);
@@ -279,12 +286,19 @@ export default function ReaderView({ mobilePage, onMobilePage, onCloseBook }: {
   const deleteNote = useReaderStore((state) => state.deleteNote);
   const loadBookmarks = useReaderStore((state) => state.loadBookmarks);
   const toggleBookmark = useReaderStore((state) => state.toggleBookmark);
+  const typography = useSettingsStore((state) => mobile ? state.readerTypography : null);
+  const setReaderTypography = useSettingsStore((state) => state.setReaderTypography);
   const viewportRef = useRef<HTMLDivElement | null>(null);
+  const toolsRef = useRef<HTMLDivElement>(null);
+  const contentsRef = useRef<HTMLDivElement>(null);
+  const contentsButton = useRef<HTMLButtonElement>(null);
+  const contentsId = useId();
   const paraRefs = useRef<Map<number, HTMLElement>>(new Map());
   const scrollAnchor = useRef<{
     bookId: string | null;
     position: number;
     paragraphs: Paragraph[];
+    typography: typeof typography;
     offset: number;
     scrollTop: number;
   } | null>(null);
@@ -292,12 +306,18 @@ export default function ReaderView({ mobilePage, onMobilePage, onCloseBook }: {
   const [noteOpen, setNoteOpen] = useState(false);
   const [markPanel, setMarkPanel] = useState<MarkPanel>(null);
   const [toolsOpen, setToolsOpen] = useState(false);
+  const [showContents, setShowContents] = useState(false);
   const [query, setQuery] = useState("");
   const [selection, setSelection] = useState<SelectionDraft | null>(null);
   const [focusedHighlightId, setFocusedHighlightId] = useState<string | null>(
     null,
   );
   const closeTool = () => onMobilePage?.("reader");
+  const contentsOpen = mobile && !toolPage && (showContents || mobilePage === "contents");
+  const closeContents = useCallback(() => {
+    setShowContents(false);
+    if (mobilePage === "contents") onMobilePage?.("reader");
+  }, [mobilePage, onMobilePage]);
   const setMarks = (value: MarkPanel) => {
     if (mobile) onMobilePage?.(value ?? "reader");
     else setMarkPanel(value);
@@ -309,23 +329,37 @@ export default function ReaderView({ mobilePage, onMobilePage, onCloseBook }: {
     void loadBookmarks();
   }, [bookId, loadBookmarks, loadNotes]);
 
+  useEffect(() => {
+    if (!mobile || (!toolsOpen && !contentsOpen)) return;
+    const closeOutside = (event: PointerEvent) => {
+      if (!(event.target instanceof Node)) return;
+      if (toolsOpen && !toolsRef.current?.contains(event.target)) setToolsOpen(false);
+      if (contentsOpen && !contentsRef.current?.contains(event.target)) closeContents();
+    };
+    document.addEventListener("pointerdown", closeOutside);
+    return () => document.removeEventListener("pointerdown", closeOutside);
+  }, [closeContents, contentsOpen, mobile, toolsOpen]);
+
   useLayoutEffect(() => {
     const viewport = viewportRef.current;
     const paragraph = paraRefs.current.get(userPosition);
     if (toolPage || viewport === null || paragraph === undefined) return;
     const anchor = scrollAnchor.current;
     const samePosition = anchor?.bookId === bookId && anchor.position === userPosition;
-    if (samePosition && anchor.paragraphs === paragraphs) return;
-    // 替换段落窗口时，保留当前段在视口里的像素位置。
-    const offset = samePosition ? anchor.offset : 0;
+    if (samePosition && anchor.paragraphs === paragraphs && anchor.typography === typography) return;
+    // 换段落窗口时保留偏移。排版缩短段落时，把偏移限制在段内。
+    let offset = samePosition ? anchor.offset : 0;
+    if (samePosition && anchor.typography !== typography && paragraph.offsetHeight > 0) {
+      offset = Math.max(offset, 1 - paragraph.offsetHeight);
+    }
     const top = viewport.getBoundingClientRect().top;
     viewport.scrollTop += paragraph.getBoundingClientRect().top - top - offset;
     scrollAnchor.current = {
-      bookId, position: userPosition, paragraphs,
+      bookId, position: userPosition, paragraphs, typography,
       offset: paragraph.getBoundingClientRect().top - top,
       scrollTop: viewport.scrollTop,
     };
-  }, [bookId, navigation, paragraphs, toolPage, userPosition]);
+  }, [bookId, navigation, paragraphs, toolPage, typography, userPosition]);
 
   const handleScroll = () => {
     const viewport = viewportRef.current;
@@ -344,7 +378,7 @@ export default function ReaderView({ mobilePage, onMobilePage, onCloseBook }: {
     const paragraph = paraRefs.current.get(position);
     if (paragraph === undefined) return;
     scrollAnchor.current = {
-      bookId, position, paragraphs,
+      bookId, position, paragraphs, typography,
       offset: paragraph.getBoundingClientRect().top - top,
       scrollTop: viewport.scrollTop,
     };
@@ -491,8 +525,63 @@ export default function ReaderView({ mobilePage, onMobilePage, onCloseBook }: {
   const nyxStatus = nyxStatusOf(bookId, nyxPosition, userPosition);
   const nyxStatusText = nyxStatus === "reading" ? readingPolicy.copy.ReaderView.text_2 : readingPolicy.copy.ReaderView.text_3;
 
+  const bookmarkLabel = currentBookmark === undefined ? readerCopy.text_4 : readerCopy.text_5;
+  const toggleCurrentBookmark = () => {
+    if (currentParagraph !== undefined) void toggleBookmark(currentParagraph.id);
+  };
+  const tools = <div className="reader-tools" ref={toolsRef} onBlur={(event) => {
+    if (!event.currentTarget.contains(event.relatedTarget) && (!mobile || event.relatedTarget !== null)) {
+      setToolsOpen(false);
+    }
+  }} onKeyDown={(event) => {
+    if (event.key === "Escape" && toolsOpen) {
+      setToolsOpen(false);
+      event.currentTarget.querySelector("button")?.focus();
+    }
+  }}>
+    <button type="button" className="reader-tool reader-tool--icon"
+      aria-label={readerCopy.aria_label_4} title={readerCopy.aria_label_4}
+      aria-expanded={toolsOpen} onClick={() => {
+        if (contentsOpen) closeContents();
+        setToolsOpen((open) => !open);
+      }}>⋯</button>
+    {toolsOpen && <div className="reader-tools__menu">
+      {typography && <div className="reader-tools__typography">
+        <label>
+          <span>{readerCopy.mobile_font_size}</span>
+          <output>{formatPolicyText(readingPolicy.templates.Mobile.font_size, { p0: typography.fontSize })}</output>
+          <input type="range" aria-label={readerCopy.mobile_font_size} value={typography.fontSize}
+            min={mobileType.font_size_px.min} max={mobileType.font_size_px.max} step={mobileType.font_size_px.step}
+            onChange={(event) => setReaderTypography({ ...typography, fontSize: event.currentTarget.valueAsNumber })} />
+        </label>
+        <label>
+          <span>{readerCopy.mobile_line_height}</span>
+          <output>{formatPolicyText(readingPolicy.templates.Mobile.line_height, { p0: typography.lineHeight.toFixed(2) })}</output>
+          <input type="range" aria-label={readerCopy.mobile_line_height} value={typography.lineHeight}
+            min={mobileType.line_height.min} max={mobileType.line_height.max} step={mobileType.line_height.step}
+            onChange={(event) => setReaderTypography({ ...typography, lineHeight: event.currentTarget.valueAsNumber })} />
+        </label>
+      </div>}
+      {mobile && <button type="button" disabled={currentParagraph === undefined}
+        onClick={() => { toggleCurrentBookmark(); setToolsOpen(false); }}>{bookmarkLabel}</button>}
+      <button type="button" onClick={() => { setMarks("highlights"); setToolsOpen(false); }}>{readerCopy.button}</button>
+      <button type="button" onClick={() => { setMarks("bookmarks"); setToolsOpen(false); }}>{readerCopy.button_2}</button>
+      {readCount >= 1 && <button type="button" onClick={() => {
+        resetScrollAnchor();
+        void reread();
+        setToolsOpen(false);
+      }}>{readerCopy.button_3}</button>}
+      <button type="button" onClick={() => {
+        if (mobile) onMobilePage?.("notes");
+        else setNoteOpen(true);
+        setToolsOpen(false);
+      }}>{readerCopy.button_4}</button>
+      {mobile && mobileTools && <div className="reader-tools__navigation" onClick={() => setToolsOpen(false)}>{mobileTools}</div>}
+    </div>}
+  </div>;
+
   const body = <>
-      <header className="reader__header">
+      <header className={mobile ? "reader__header nyx-mobile__reader-header" : "reader__header"}>
         <button
           type="button"
           className="reader-tool reader-tool--icon"
@@ -503,29 +592,47 @@ export default function ReaderView({ mobilePage, onMobilePage, onCloseBook }: {
           ←
         </button>
         <div className="reader__identity">
-          <strong className="reader__title">{title}</strong>
-          {author !== "" && <span className="reader__author">{author}</span>}
+          {mobile ? <h1 className="reader__title">{title}</h1> : <strong className="reader__title">{title}</strong>}
+          {!mobile && author !== "" && <span className="reader__author">{author}</span>}
         </div>
-        {mobile && <button type="button" className="reader-tool" onClick={() => onMobilePage?.("contents")}>
-          {readingPolicy.copy.ReaderView.mobile_contents}
-        </button>}
+        {mobile && <div ref={contentsRef} onKeyDown={(event) => {
+          if (event.key !== "Escape" || !contentsOpen) return;
+          closeContents();
+          contentsButton.current?.focus({ preventScroll: true });
+        }} onBlur={(event) => {
+          if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget)) closeContents();
+        }}>
+          <button ref={contentsButton} type="button" className="reader-tool reader-contents__toggle"
+            aria-expanded={contentsOpen} aria-controls={contentsOpen && bookId ? contentsId : undefined}
+            disabled={bookId === null || totalParagraphs === 0}
+            onClick={() => {
+              setToolsOpen(false);
+              if (contentsOpen) closeContents();
+              else setShowContents(true);
+            }}>
+            {readerCopy.mobile_contents}
+          </button>
+          {contentsOpen && bookId && <Contents id={contentsId} key={bookId} bookId={bookId} total={totalParagraphs}
+            onJump={(index) => {
+              closeContents();
+              contentsButton.current?.focus({ preventScroll: true });
+              void moveTo(index);
+            }} />}
+        </div>}
+        {mobile && tools}
         {!mobile && <span className="reader__pos">
           {nyxStatusText}{readingPolicy.copy.ReaderView.span}{nyxPosition}{readingPolicy.copy.ReaderView.span_2}{userPosition} / {totalParagraphs} 段
         </span>}
-        <button
+        {!mobile && <button
           type="button"
           className="reader-tool reader-tool--icon"
-          aria-label={currentBookmark === undefined ? readingPolicy.copy.ReaderView.text_4 : readingPolicy.copy.ReaderView.text_5}
-          title={currentBookmark === undefined ? readingPolicy.copy.ReaderView.text_4 : readingPolicy.copy.ReaderView.text_5}
+          aria-label={bookmarkLabel}
+          title={bookmarkLabel}
           disabled={currentParagraph === undefined}
-          onClick={() => {
-            if (currentParagraph !== undefined) {
-              void toggleBookmark(currentParagraph.id);
-            }
-          }}
+          onClick={toggleCurrentBookmark}
         >
           {currentBookmark === undefined ? "☆" : "★"}
-        </button>
+        </button>}
       </header>
       <div className="reader__body">
         <div className="reader__viewport">
@@ -591,45 +698,22 @@ export default function ReaderView({ mobilePage, onMobilePage, onCloseBook }: {
           )}
         </div>
       </div>
-      {mobile && nyxPosition !== userPosition && <button type="button" className="reader__nyx-position"
-        onClick={() => void moveTo(nyxPosition)}>
-        {formatPolicyText(readingPolicy.templates.Mobile.position, { p0: name ?? readingPolicy.copy.ReaderView.mobile_name, p1: nyxPosition })}
-      </button>}
-      <footer className="reader__footer">
-        {mobile && totalParagraphs > 0 && <span className="reader__pos">
-          {formatPolicyText(readingPolicy.templates.reader_progress, { p0: userPosition, p1: totalParagraphs })}
-        </span>}
+      {!mobile && <footer className="reader__footer">
         <div className="reader__footer-spacer" />
-        <div className="reader-tools" onBlur={(event) => {
-          if (!event.currentTarget.contains(event.relatedTarget)) setToolsOpen(false);
-        }} onKeyDown={(event) => {
-          if (event.key === "Escape") {
-            setToolsOpen(false);
-            event.currentTarget.querySelector("button")?.focus();
-          }
-        }}>
-          <button type="button" className="reader-tool reader-tool--icon" aria-label={readingPolicy.copy.ReaderView.aria_label_4} title={readingPolicy.copy.ReaderView.aria_label_4} aria-expanded={toolsOpen} onClick={() => setToolsOpen((open) => !open)}>⋮</button>
-          {toolsOpen && <div className="reader-tools__menu">
-            <button type="button" onClick={() => { setMarks("highlights"); setToolsOpen(false); }}>{readingPolicy.copy.ReaderView.button}</button>
-            <button type="button" onClick={() => { setMarks("bookmarks"); setToolsOpen(false); }}>{readingPolicy.copy.ReaderView.button_2}</button>
-            {readCount >= 1 && <button type="button" onClick={() => {
-              resetScrollAnchor();
-              void reread();
-              setToolsOpen(false);
-            }}>{readingPolicy.copy.ReaderView.button_3}</button>}
-            <button type="button" onClick={() => { if (mobile) onMobilePage?.("notes"); else setNoteOpen(true); setToolsOpen(false); }}>{readingPolicy.copy.ReaderView.button_4}</button>
-          </div>}
-        </div>
-      </footer>
+        {tools}
+      </footer>}
 
   </>;
   return (
     <div className={mobile ? "nyx-mobile__reader" : "reader"}>
-      {mobile ? <div className="reader" hidden={toolPage}>{body}</div> : body}
+      {mobile ? <div className="reader" hidden={toolPage} style={typography ? {
+        "--reader-font-size": `${typography.fontSize}px`,
+        "--reader-line-height": typography.lineHeight,
+      } as CSSProperties : undefined}>{body}</div> : body}
       {mobile && bookId && !toolPage && <ReadingCompanion key={bookId} bookId={bookId} open={mobilePage === "companion"}
-        onToggle={() => onMobilePage?.(mobilePage === "companion" ? "reader" : "companion")} />}
-      {mobilePage === "contents" && bookId && <Contents bookId={bookId} total={totalParagraphs} onClose={closeTool}
-        onJump={(index) => { closeTool(); void moveTo(index); }} />}
+        position={totalParagraphs > 0 ? nyxPosition : null}
+        onJump={() => void moveTo(nyxPosition)}
+        onOpenChange={(open) => onMobilePage?.(open ? "companion" : "reader")} />}
       {(noteOpen || mobilePage === "notes" || mobilePage === "new-note") && <NotePanel
         page={mobile}
         writeOnly={mobilePage === "new-note"}

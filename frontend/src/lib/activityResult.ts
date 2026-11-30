@@ -1,5 +1,6 @@
 import { formatPolicyText } from "./policy";
 import frontendPolicy from "../../../nyx/settings/frontend.json";
+import activityPolicy from "../../../nyx/settings/activity.json";
 import type { Activity, ActivityType } from "../types/api";
 
 // 活动产出文案纯函数。
@@ -65,6 +66,42 @@ export function formatResult(a: Activity): string | null {
     return parts.length > 0 ? parts.join(" — ") : null;
   }
   return null;
+}
+
+function creationCheckpoint(a: Activity): Record<string, unknown> {
+  const checkpoint = a.progress.creation;
+  return typeof checkpoint === "object" && checkpoint !== null
+    ? checkpoint as Record<string, unknown>
+    : {};
+}
+
+function creationResult(a: Activity): Record<string, unknown> {
+  const result = a.progress.result;
+  return typeof result === "object" && result !== null
+    ? result as Record<string, unknown>
+    : {};
+}
+
+/** 创作形式标签，兼容新计划字段和旧 checkpoint 的 style。 */
+export function formatCreationForm(a: Activity): string | null {
+  if (a.type !== "creation") return null;
+  const result = creationResult(a);
+  const checkpoint = creationCheckpoint(a);
+  const label = result.form_label ?? checkpoint.form_label ?? checkpoint.style;
+  if (typeof label === "string" && label.length > 0) return label;
+  const form = result.form ?? checkpoint.form;
+  if (typeof form !== "string") return null;
+  const forms = activityPolicy.creation.forms as Record<string, { label: string }>;
+  return forms[form]?.label ?? form;
+}
+
+/** 创作规划确定的主题。旧记录没有规划主题时返回 null。 */
+export function formatCreationTheme(a: Activity): string | null {
+  if (a.type !== "creation") return null;
+  const result = creationResult(a);
+  const checkpoint = creationCheckpoint(a);
+  const theme = result.theme ?? checkpoint.theme;
+  return typeof theme === "string" && theme.length > 0 ? theme : null;
 }
 
 /** 已完成活动的落盘路径；当前读书与创作产出可带 path。 */

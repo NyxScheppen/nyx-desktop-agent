@@ -2,6 +2,8 @@ import frontendPolicy from "../../../../nyx/settings/frontend.json";
 import { formatDateTime } from "../../lib/time";
 import { useEffect, useState } from "react";
 import {
+  formatCreationForm,
+  formatCreationTheme,
   formatOutputBody,
   formatOutputPath,
   formatResult,
@@ -43,6 +45,8 @@ export default function CreationPanel() {
           <button type="button" className="reader-tool" onClick={() => setSelectedId(null)}>{frontendPolicy.copy.CreationPanel.button}</button>
           <h3>{formatResult(selected)}</h3>
           <time>{dateTimeLabel(selected.ended_at ?? selected.started_at)}</time>
+          {formatCreationForm(selected) !== null && <p className="panel-item__meta">{frontendPolicy.copy.CreationPanel.form}{formatCreationForm(selected)}</p>}
+          {formatCreationTheme(selected) !== null && <p className="panel-item__meta">{frontendPolicy.copy.CreationPanel.theme}{formatCreationTheme(selected)}</p>}
           <p className="panel-item__meta">{frontendPolicy.copy.CreationPanel.p_2}{selected.id}</p>
           <div className="creation-record__body">{formatOutputBody(selected)}</div>
           {formatOutputPath(selected) !== null && <p className="panel-item__meta" title={formatOutputPath(selected) ?? undefined}>{frontendPolicy.copy.CreationPanel.p_3}{formatOutputPath(selected)}</p>}
@@ -59,6 +63,7 @@ export default function CreationPanel() {
                   <span className="creation-shelf__monogram" aria-hidden="true">{title.charAt(0)}</span>
                   <span className="panel-item__main">{title}</span>
                   <span className="panel-item__meta">{dateTimeLabel(activity.ended_at ?? activity.started_at)}</span>
+                  {formatCreationForm(activity) !== null && <span className="panel-item__meta">{formatCreationForm(activity)}</span>}
                 </button>
               </li>
             );

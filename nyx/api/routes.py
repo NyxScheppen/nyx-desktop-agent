@@ -470,7 +470,7 @@ def build_app(
                 409, policy("expression", "conversation_branches.copy.conflict", str)
             ) from error
 
-    @fast.post("/api/chat/branches/{branch_id}/turns")
+    @fast.post("/api/chat/branches/{branch_id}/turns", response_model=None)
     async def api_chat_branch_reply(
         branch_id: UUID, payload: _BranchReplyPayload,
     ) -> BranchTurn:

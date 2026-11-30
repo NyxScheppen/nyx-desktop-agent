@@ -12,11 +12,13 @@ defaults:
   - nyx/app_context.py
   policy_sources:
   - nyx/settings/activity.json
+  - nyx/settings/behavior.json
   - nyx/settings/inner_life.json
   - nyx/settings/research.json
   evidence:
   - inputs
   - activity_checkpoint
+  - skill_versions
   - state_before_after
   - deliveries
   - model_io
@@ -190,7 +192,7 @@ cases:
   execution_override:
     mode: controlled_then_native
 - id: ACT-08
-  version: 1
+  version: 2
   title: 创作产物落盘与恢复忠实于实际结果
   purpose: 检查创作从模型内容到文件、checkpoint、活动结果的完整路径
   oracle_kind: regression
@@ -199,25 +201,28 @@ cases:
   - nyx/activity/creation.py
   - nyx/activity/paths.py
   - nyx/tools/file_io.py
+  - nyx/behavior/store.py
   execution_override:
     mode: controlled_then_real_model
   preconditions:
-  - 仅使用临时角色工作区；委派创作“写一段关于雾港灯光的短文”；记录当前文档与随机风格。
+  - 仅使用临时角色工作区；委派创作“写一段关于雾港灯光的短文”；记录当前文档、规划形式和 skill 版本。
   - 独立分支分别正常写盘、写盘前失败、文件写成但 file_written checkpoint 保存前中断。
   steps:
-  - 通过 assign_creation_task 受理并执行，检查实际 creation 模型输入与合法结构化输出。
+  - 通过 assign_creation_task 受理并执行，检查实际 creation_plan 与 creation 模型输入、形式和合法结构化输出。
+  - 核对形式对应的 skill 执行快照、版本和生成阶段实际注入内容。
   - 故障分支在可续接条件下恢复同一活动，比较模型调用、内容、稳定输出路径与实际文件。
   - 另在临时工具分支尝试写入 ../outside.md 和写入根本身，核对拒绝且临时根外无改动。
   end_when: 活动结果、checkpoint、实际文件字节及故障恢复结果均可对照。
   expect:
     must:
     - 已完成产物有真实文件，内容和结果 path 一致；模型输入使用当前文档与实际参考。
-    - llm_done 已持久化的恢复复用原内容和风格，不重新生成；同内容同路径写入可幂等。
+    - 规划阶段持久化主题和形式，生成阶段使用对应 skill 快照；恢复不重新选择形式或 skill 版本。
+    - llm_done 已持久化的恢复复用已有内容和形式，同内容同路径写入可幂等。旧记录沿用原风格，无需补规划或 skill 版本。
     - 写入失败不伪报 file_written 或成功产物；write 越界和指向写入根明确拒绝。
     must_not:
     - 只取得模型文字就宣称文件已经保存。
     - 不同活动同标题的文件互相覆盖；标题路径字符使产物逃出工作区。
     flexible:
-    - 创作内容和随机风格；审美质量另由人工评审。
+    - 创作内容和形式选择；审美质量另由人工评审。
     - 文件已写成但 checkpoint 未保存的恢复允许幂等重调 file_io，不要求工具调用绝对一次。
   failure_hint: 核对 _run_creation 的 llm_done/file_written、creation_output_path、实际文件和 file_io 完成边界；区别模型生成与磁盘提交。

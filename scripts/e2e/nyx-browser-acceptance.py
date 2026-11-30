@@ -52,12 +52,17 @@ async def simulate(page: Page, url: str, *, mobile: bool) -> None:
     await advance.wait_for()
     clock = page.get_by_label("沙箱时钟（北京时间）")
     await page.wait_for_function(
-        """() => document.querySelector('.sandbox-clock time')?.textContent.includes('第')
-            || document.querySelector('.sandbox-feedback .error-text')""",
+        """() => {
+            const clock = document.querySelector('.sandbox-clock time');
+            return clock?.textContent.includes('第')
+                || document.querySelector('.sandbox-feedback .error-text');
+        }""",
         timeout=120_000,
     )
     before = await clock.text_content()
-    assert before and "第" in before, await page.locator(".sandbox-feedback").inner_text()
+    assert before and "第" in before, await page.locator(
+        ".sandbox-feedback",
+    ).inner_text()
     await advance.click()
     await page.wait_for_function(
         "(before) => document.querySelector('.sandbox-clock time').textContent !== before",
@@ -110,7 +115,8 @@ async def branch_chat(
         await page.get_by_role("button", name="聊天", exact=True).click()
     pane = page.locator(".nyx-mobile__chat" if mobile else ".conversation-column")
     timeline = pane.get_by_role("combobox", name="对话分支")
-    await pane.locator(".chat-input__tools").get_by_role("combobox", name="讨论模式").wait_for()
+    tools = pane.locator(".chat-input__tools")
+    await tools.get_by_role("combobox", name="讨论模式").wait_for()
     await timeline.wait_for()
     await pane.get_by_text("茶叶风铃", exact=False).wait_for()
     if existing is not None:
@@ -144,8 +150,10 @@ async def branch_chat(
     revised = "这次改到周六共读。"
     await edit.get_by_role("textbox", name="修改我的消息").fill(revised)
     await edit.get_by_role("button", name="修改并发送到新分支").click()
-    await pane.get_by_text(revised, exact=True).wait_for()
-    assert await pane.get_by_text("茶叶风铃", exact=False).count() == 0
+    await edit.wait_for(state="hidden")
+    history = pane.locator(".message-list")
+    await history.get_by_text(revised, exact=True).wait_for()
+    assert await history.get_by_text(CONTINUITY["CORRECTION"], exact=True).count() == 0
     await timeline.select_option("")
     await pane.get_by_text("茶叶风铃", exact=False).wait_for()
     return branch
@@ -167,7 +175,8 @@ async def annotate_speech(page: Page, pane: Locator) -> None:
     assert await page.evaluate("navigator.clipboard.readText()") == "咖"
     await speech.evaluate(select)
     await menu.get_by_role("button", name="批注", exact=True).click()
-    await pane.locator(".chat-input__annotation blockquote").get_by_text("咖", exact=True).wait_for()
+    quote = pane.locator(".chat-input__annotation blockquote")
+    await quote.get_by_text("咖", exact=True).wait_for()
     await editor.fill("这是一条分支批注。")
     await pane.get_by_role("button", name="发送批注").click()
     await pane.get_by_text("这是一条分支批注。", exact=True).wait_for()

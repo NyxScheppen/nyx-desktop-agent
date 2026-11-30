@@ -21,6 +21,7 @@ import CreationPanel from "./components/panels/CreationPanel";
 import DesiresPanel from "./components/panels/DesiresPanel";
 import EvalPanel from "./components/panels/EvalPanel";
 import CompanionSimulation from "./components/panels/CompanionSimulation";
+import TestResults from "./components/panels/TestResults";
 import ExpressionHistoryPanel from "./components/panels/ExpressionHistoryPanel";
 import MemoryPanel from "./components/panels/MemoryPanel";
 import PersonalPlansPanel from "./components/panels/PersonalPlansPanel";
@@ -171,6 +172,7 @@ function ConnectedApp({ mobile }: { mobile: boolean }) {
     if (panel === "memory") return <MemoryPanel />;
     if (panel === "eval") return <EvalPanel />;
     if (panel === "simulation") return <CompanionSimulation />;
+    if (panel === "test-results") return <TestResults mobile={mobile} />;
     if (panel === "behavior") return <BehaviorPanel />;
     if (panel === "history") return <ExpressionHistoryPanel />;
     if (panel === "settings") return <SettingsView deviceOnly={mobile} onCreateCharacter={mobile ? undefined : () => setView("character-create")} />;

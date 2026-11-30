@@ -95,6 +95,20 @@ export function getInitiativeSettings(signal: AbortSignal): Promise<{ cooldown_m
   return request(`${BASE_URL}/api/initiative/settings`, { signal });
 }
 
+export type AcceptanceReport = {
+  started_at: string;
+  finished_at: string;
+  drivers: {
+    name: string;
+    status: "passed" | "failed" | "timed_out" | "interrupted" | "not_run";
+    duration_ms: number | null;
+  }[];
+};
+
+export function getAcceptanceReport(signal: AbortSignal): Promise<AcceptanceReport | null> {
+  return request(BASE_URL + "/api/e2e-report", { signal, cache: "no-store" });
+}
+
 export function saveInitiativeSettings(cooldownMinutes: number, signal: AbortSignal): Promise<{ cooldown_minutes: number }> {
   return request(`${BASE_URL}/api/initiative/settings`, {
     method: "PUT",

@@ -1,0 +1,44 @@
+.test-results {
+  min-width: 0;
+  width: min(100%, 52rem);
+  margin: 0 auto;
+  padding: clamp(.75rem, 2vw, 1.5rem);
+  border: 2px double var(--gold);
+  color: var(--ink);
+  background: var(--parchment);
+}
+
+.test-results__header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: .75rem;
+}
+
+.test-results__header h1 { margin: 0; }
+.test-results__header button { margin-inline-start: auto; }
+
+.test-results__times {
+  display: flex;
+  flex-wrap: wrap;
+  gap: .6rem 1.5rem;
+}
+
+.test-results__times dt { font-size: .85em; }
+.test-results__times dd { margin: 0; font-variant-numeric: tabular-nums; }
+
+.test-results table { width: 100%; border-collapse: collapse; }
+.test-results :is(th, td) {
+  padding: .5rem .375rem;
+  text-align: start;
+  border-bottom: 1px solid var(--rule);
+}
+.test-results thead { background: var(--parchment-deep); }
+.test-results tbody th { font-weight: normal; overflow-wrap: anywhere; }
+.test-results td { white-space: nowrap; }
+.test-results tr:is([data-status="failed"], [data-status="timed_out"], [data-status="interrupted"]) td:first-of-type {
+  color: var(--accent);
+  font-weight: 700;
+}
+.test-results tr[data-status="not_run"] { color: var(--ink-soft, var(--ink)); }

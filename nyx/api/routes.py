@@ -31,6 +31,7 @@ from nyx.activity.observe import classify_presence
 from nyx.app_context import _App, _Host
 from nyx.character_cards import MAX_CARD_BYTES, build_package, load_card
 from nyx.enums import ActivityType, BoundaryResult, EventType, MemoryKind, MemoryType
+from nyx.eval.acceptance import REPORT_PATH, AcceptanceReport, read_report
 from nyx.events.bus import EventAdmissionError, ReplayComplete
 from nyx.expression.branches import (
     BranchConflict,
@@ -1551,6 +1552,15 @@ def build_host_app(host: _Host, *, launch_nonce: str | None) -> FastAPI:
     fast = FastAPI(title="Nyx Agent")
     fast.add_exception_handler(RequestValidationError, _validation_error)
     bound: dict[str, tuple[_App, FastAPI]] = {}
+
+    @fast.get("/api/e2e-report")
+    async def e2e_report() -> AcceptanceReport | None:
+        try:
+            return await asyncio.to_thread(read_report, host.root / REPORT_PATH)
+        except (OSError, ValidationError) as error:
+            raise HTTPException(
+                503, policy("eval", "e2e.unavailable", str)
+            ) from error
 
     @fast.get("/api/ready")
     async def ready() -> dict[str, str | None]:

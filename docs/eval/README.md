@@ -35,6 +35,16 @@ uv run --no-sync python scripts/run_e2e.py --only nyx-p5-companion-continuity-e2
 uv run --no-sync python scripts/run_e2e.py --only nyx-browser-acceptance
 ```
 
+### 在网页和手机查看结果
+
+附加 `--report` 会把本次运行的起止时间、场景状态和用时写入 `data/e2e-report.json`，替换上一份报告。网页导航和手机侧栏的「测试结果」从连接的宿主读取该摘要。
+
+```powershell
+uv run --no-sync python scripts/run_e2e.py --only nyx-p5-companion-continuity-e2e --report
+```
+
+运行器在隔离环境中执行。报告可用 `--report <路径>` 写到指定位置。远程宿主读取其工作目录下的 `data/e2e-report.json`，可以将已生成的摘要放到该位置。报告只包含场景名、状态、时间和用时。
+
 ## 七日陪伴轨迹
 
 ```powershell

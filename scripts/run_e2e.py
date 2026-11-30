@@ -9,7 +9,17 @@ import subprocess
 import sys
 import tempfile
 from contextlib import suppress
+from datetime import UTC, datetime
 from pathlib import Path
+from time import monotonic
+
+from nyx.eval.acceptance import (
+    REPORT_PATH,
+    AcceptanceDriver,
+    AcceptanceReport,
+    write_report,
+)
+from nyx.policy import policy
 
 
 def acceptance_scripts(root: Path) -> list[Path]:
@@ -44,7 +54,10 @@ def run_driver(script: Path, root: Path, env: dict[str, str], timeout: int) -> i
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--timeout", type=int, default=600)
+    parser.add_argument(
+        "--timeout", type=int,
+        default=policy("eval", "e2e.driver_timeout_seconds", int),
+    )
     root = Path(__file__).resolve().parents[1]
     core = {path.stem: path for path in acceptance_scripts(root)}
     if not core:
@@ -60,6 +73,10 @@ def main() -> int:
         "--browser", action="store_true",
         help="also run the built frontend in Chromium",
     )
+    parser.add_argument(
+        "--report", nargs="?", type=Path, const=root / REPORT_PATH,
+        help=f"publish a JSON summary (default path: {REPORT_PATH.as_posix()})",
+    )
     args = parser.parse_args()
     if args.timeout < 1:
         parser.error("--timeout must be positive")
@@ -69,6 +86,29 @@ def main() -> int:
     selected = list(dict.fromkeys(args.only)) if args.only else list(core)
     if args.browser and browser.stem not in selected:
         selected.append(browser.stem)
+    results = {
+        name: AcceptanceDriver(name=name, status="not_run")
+        for name in drivers
+    }
+    started_at = datetime.now(UTC)
+    try:
+        return run_selected(drivers, selected, results, root, args.timeout)
+    finally:
+        if args.report is not None:
+            write_report(args.report, AcceptanceReport(
+                started_at=started_at,
+                finished_at=datetime.now(UTC),
+                drivers=list(results.values()),
+            ))
+
+
+def run_selected(
+    drivers: dict[str, Path],
+    selected: list[str],
+    results: dict[str, AcceptanceDriver],
+    root: Path,
+    timeout: int,
+) -> int:
     with tempfile.TemporaryDirectory(prefix="nyx-e2e-") as directory:
         config = Path(directory) / "config.yaml"
         config.write_text("{}\n", encoding="utf-8")
@@ -92,14 +132,27 @@ def main() -> int:
         for name in selected:
             script = drivers[name]
             print(f"==> {script.relative_to(root)}", flush=True)
+            result = results[name]
+            started = monotonic()
             try:
-                returncode = run_driver(script, root, env, args.timeout)
+                returncode = run_driver(script, root, env, timeout)
             except subprocess.TimeoutExpired:
-                print(f"TIMEOUT: {name} ({args.timeout}s)", flush=True)
+                result.status = "timed_out"
+                print(f"TIMEOUT: {name} ({timeout}s)", flush=True)
                 return 1
+            except KeyboardInterrupt:
+                result.status = "interrupted"
+                raise
+            except OSError:
+                result.status = "failed"
+                raise
+            finally:
+                result.duration_ms = round((monotonic() - started) * 1000)
             if returncode:
+                result.status = "failed"
                 print(f"FAILED: {name} ({returncode})", flush=True)
                 return 1
+            result.status = "passed"
     print(f"PASS: {len(selected)} acceptance drivers", flush=True)
     return 0
 

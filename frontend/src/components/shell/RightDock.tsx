@@ -12,6 +12,7 @@ export type View =
   | "behavior"
   | "eval"
   | "simulation"
+  | "test-results"
   | "history"
   | "settings"
   | "character-create";

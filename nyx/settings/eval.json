@@ -1,4 +1,26 @@
 {
+  "e2e": {
+    "driver_timeout_seconds": 600,
+    "unavailable": "暂时无法读取端到端验收报告。",
+    "copy": {
+      "loading": "正在读取验收结果…",
+      "empty": "当前宿主还没有可查看的验收报告。",
+      "refresh": "刷新结果",
+      "started": "开始时间",
+      "finished": "结束时间",
+      "driver": "验收场景",
+      "status": "结果",
+      "duration": "用时",
+      "seconds": "秒",
+      "labels": {
+        "passed": "通过",
+        "failed": "失败",
+        "timed_out": "超时",
+        "interrupted": "已中断",
+        "not_run": "未执行"
+      }
+    }
+  },
   "rules": {
     "_OOC_STEP": 0.5,
     "_BLACKLIST": [

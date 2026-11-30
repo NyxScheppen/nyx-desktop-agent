@@ -118,6 +118,11 @@
           "view": "simulation"
         },
         {
+          "label": "测试结果",
+          "icon": "✓",
+          "view": "test-results"
+        },
+        {
           "label": "历史",
           "icon": "↺",
           "view": "history"

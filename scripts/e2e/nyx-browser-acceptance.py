@@ -7,7 +7,8 @@ import socket
 import subprocess
 import sys
 import tempfile
-from datetime import datetime, timedelta
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
 
@@ -17,7 +18,13 @@ from playwright.async_api import Page, async_playwright
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
-from nyx.enums import TickType  # noqa: E402
+from nyx.enums import EventType, TickType  # noqa: E402
+from nyx.eval.acceptance import (  # noqa: E402
+    REPORT_PATH,
+    AcceptanceDriver,
+    AcceptanceReport,
+    write_report,
+)
 from nyx.policy import policy  # noqa: E402
 from nyx.timezone import USER_TIMEZONE  # noqa: E402
 
@@ -56,27 +63,133 @@ async def simulate(page: Page, url: str, *, mobile: bool) -> None:
     await simulation.get_by_role("heading", name="第一次约定").wait_for()
 
 
-async def branch_chat(page: Page) -> None:
-    await page.get_by_role("button", name="聊天", exact=True).click()
+async def open_mobile_view(page: Page, name: str) -> None:
+    await page.get_by_role("button", name="打开侧栏").click()
+    drawer = page.get_by_role("dialog")
+    await drawer.get_by_role("button", name=name, exact=True).click()
+
+
+async def branch_chat(
+    page: Page, *, mobile: bool, existing: str | None = None,
+) -> str:
+    if mobile:
+        await open_mobile_view(page, policy("frontend", "copy.Mobile.chat", str))
+    else:
+        await page.get_by_role("button", name="聊天", exact=True).click()
     await page.get_by_role("button", name="对话分支", exact=True).click()
     pane = page.get_by_role("region", name="对话分支")
+    timeline = pane.get_by_role("combobox", name="对话分支")
+    await pane.get_by_text("茶叶风铃", exact=False).wait_for()
+    if existing is not None:
+        await timeline.select_option(existing)
+        await pane.get_by_text("咖啡", exact=True).wait_for()
+        assert await pane.get_by_text("茶叶风铃", exact=False).count() == 0
+        await timeline.select_option("")
     await pane.get_by_text("茶叶风铃", exact=False).wait_for()
     await pane.locator("article").filter(has_text="白鹭书店").get_by_role(
-        "button", name="从这一轮另开分支",
+        "button", name="回滚到这一轮并分支",
     ).click()
     await pane.get_by_role("textbox", name="在这条分支继续聊").fill(CONTINUITY["QUERY"])
     await pane.get_by_role("button", name="发送", exact=True).click()
     await pane.get_by_text("咖啡", exact=True).wait_for()
     assert await pane.get_by_text("茶叶风铃", exact=False).count() == 0
-    await pane.get_by_role("combobox", name="对话分支").select_option("")
+    branch = await timeline.input_value()
+    assert branch and branch != existing
+    await timeline.select_option("")
     await pane.get_by_text("茶叶风铃", exact=False).wait_for()
+    await page.get_by_role("button", name="返回聊天", exact=True).click()
+    await page.locator(".chat-input__field").wait_for()
+    return branch
 
 
-async def personal_plans(desktop: Page, mobile: Page, app) -> None:
+async def test_results(desktop: Page, mobile: Page, path: Path) -> None:
+    await desktop.get_by_role("button", name="测试结果", exact=True).click()
+    await open_mobile_view(mobile, "测试结果")
+    for page in (desktop, mobile):
+        await page.get_by_text("当前宿主还没有可查看的验收报告。").wait_for()
+
+    now = datetime.now(UTC)
+    write_report(path, AcceptanceReport(started_at=now, finished_at=now, drivers=[
+        AcceptanceDriver(
+            name="nyx-p5-companion-continuity-e2e", status="passed", duration_ms=1234,
+        ),
+        AcceptanceDriver(
+            name="nyx-browser-acceptance", status="timed_out", duration_ms=1000,
+        ),
+        AcceptanceDriver(name="nyx-p5-conversation-e2e", status="not_run"),
+    ]))
+    for page in (desktop, mobile):
+        await page.get_by_role("button", name="刷新结果").click()
+        await page.get_by_role("heading", name="测试结果").wait_for()
+        report = page.locator("article.test-results")
+        for name, status in (
+            ("nyx-p5-companion-continuity-e2e", "通过"),
+            ("nyx-browser-acceptance", "超时"),
+            ("nyx-p5-conversation-e2e", "未执行"),
+        ):
+            row = report.get_by_role("row").filter(has_text=name)
+            await row.get_by_role("cell", name=status, exact=True).wait_for()
+        assert await report.locator("time").count() == 2
+        assert await report.evaluate(
+            "(panel) => panel.scrollWidth <= panel.clientWidth",
+        )
+
+
+async def reply_disposition(desktop: Page, mobile: Page, app, model) -> None:
+    note = "院子里的风铃响了，记一下就好。"
+    question = "以前你会给树取名字吗？"
+    model.reply_decisions.update({
+        (note, False): "recorded",
+        (question, False): "deferred",
+    })
+    reply = "统一回复，保留已确认的工具执行事实。"
+    waiting = desktop.get_by_text(policy("frontend", "copy.ChatInput.small", str), exact=True)
+    desktop_chat = desktop.locator(".chat-input__field")
+    mobile_chat = mobile.locator(".chat-input__field")
+    previous_replies = await desktop.get_by_text(reply, exact=True).count()
+
+    model.pause, model.entered = "reply_disposition", asyncio.Event()
+    await desktop_chat.fill(note)
+    await desktop_chat.press("Enter")
+    try:
+        await waiting.wait_for()
+        await mobile.get_by_text(note, exact=True).wait_for()
+    finally:
+        model.release.set()
+    await waiting.wait_for(state="hidden")
+    assert await desktop.get_by_text(reply, exact=True).count() == previous_replies
+
+    await mobile_chat.fill(question)
+    await mobile_chat.press("Enter")
+    await desktop.get_by_text(question, exact=True).wait_for()
+
+    async def recorded():
+        latest = await app.bus.list_events(event_type=EventType.REPLY_DISPOSITION, limit=1)
+        return (
+            latest and latest[0].content["decision"] == "deferred"
+            and await app.bus.has_effect(latest[0].correlation_id, "expression.user_message")
+        )
+    await SUPPORT["until"](recorded)
+    await waiting.wait_for(state="hidden")
+    await mobile.reload(wait_until="commit")
+    await mobile.get_by_text(question, exact=True).wait_for()
+    assert await desktop.get_by_text(reply, exact=True).count() == previous_replies
+
+    get_state = app.inner_life.get_state
+
+    async def energized():
+        return replace(await get_state(), energy=85)
+    with patch.object(app.inner_life, "get_state", energized):
+        await SUPPORT["reconsider"](app)
+    for page in (desktop, mobile):
+        await page.get_by_text(reply, exact=True).nth(previous_replies).wait_for()
+        assert await page.get_by_text(question, exact=True).count() == 1
+
+
+async def personal_plans(desktop: Page, mobile: Page, app, model) -> None:
     mobile_chat = policy("frontend", "copy.Mobile.chat", str)
     async def mobile_view(name: str) -> None:
-        await mobile.get_by_role("button", name="打开侧栏").click()
-        await mobile.get_by_role("dialog").get_by_role("button", name=name).click()
+        await open_mobile_view(mobile, name)
 
     title = "手机版录入的面试练习"
     now = datetime.now(USER_TIMEZONE)
@@ -86,29 +199,62 @@ async def personal_plans(desktop: Page, mobile: Page, app) -> None:
     await mobile_view("日程与计划")
     await mobile.get_by_role("button", name="新增日程").click()
     await mobile.get_by_label("事项").fill(title)
-    await mobile.get_by_label("开始时间").fill(start.replace(tzinfo=None).isoformat(timespec="minutes"))
-    await mobile.get_by_label("结束时间").fill(end.replace(tzinfo=None).isoformat(timespec="minutes"))
+    await mobile.get_by_label("开始时间").fill(
+        start.replace(tzinfo=None).isoformat(timespec="minutes"),
+    )
+    await mobile.get_by_label("结束时间").fill(
+        end.replace(tzinfo=None).isoformat(timespec="minutes"),
+    )
     await mobile.get_by_label("开始后还没完成时提醒我").check()
     await mobile.get_by_role("button", name="保存", exact=True).click()
     await mobile.get_by_text(title, exact=True).wait_for()
+    await mobile.get_by_role("button", name="目标", exact=True).click()
+    await mobile.get_by_role("button", name="新增目标").click()
+    await mobile.get_by_label("目标名称").fill("准备作品集")
+    await mobile.get_by_label("目标周期").select_option("long_goal")
+    await mobile.get_by_label("最新进展").fill("已经完成首页")
+    await mobile.get_by_role("button", name="保存", exact=True).click()
+    await mobile.get_by_text("准备作品集", exact=True).wait_for()
 
     await desktop.get_by_role("button", name="日程与计划", exact=True).click()
     await desktop.get_by_text(title, exact=True).wait_for()
     await desktop.get_by_role("button", name="目标", exact=True).click()
-    await desktop.get_by_role("button", name="新增目标").click()
-    await desktop.get_by_label("目标名称").fill("准备作品集")
-    await desktop.get_by_label("目标周期").select_option("long_goal")
-    await desktop.get_by_label("最新进展").fill("已经完成首页")
-    await desktop.get_by_role("button", name="保存", exact=True).click()
-    await desktop.get_by_text("准备作品集", exact=True).wait_for()
-
-    await mobile_view(mobile_chat)
-    await mobile_view("日程与计划")
-    await mobile.get_by_role("button", name="目标", exact=True).click()
-    goal = mobile.locator("li").filter(has_text="准备作品集")
+    goal = desktop.locator("li").filter(has_text="准备作品集")
     await goal.get_by_text("已经完成首页", exact=True).wait_for()
+
+    # Check the actual request sent to the model by an ordinary mobile chat.
+    await mobile_view(mobile_chat)
+    message = "准备作品集的时候，我可以先歇一下吗？"
+    chat = mobile.locator(".chat-input__field")
+    await chat.fill(message)
+    await chat.press("Enter")
+
+    async def received_prompt() -> str | None:
+        for kind, _, entries in reversed(model.calls):
+            if kind == "reply" and message in entries[-1]["content"]:
+                return entries[0]["content"]
+        return None
+
+    prompt = await SUPPORT["until"](received_prompt)
+    assert start.isoformat(timespec="minutes") in prompt
+    assert end.isoformat(timespec="minutes") in prompt
+    assert prompt.index(f'"title": "{title}"') < prompt.index('"title": "准备作品集"')
+    await mobile.get_by_text(
+        "统一回复，保留已确认的工具执行事实。", exact=True,
+    ).last.wait_for()
+
+    await chat.fill("全部的日程吧。")
+    await chat.press("Enter")
+    await mobile.get_by_text("匹配日程共 1 条。", exact=False).wait_for()
+    await mobile.get_by_text(f"「{title}」", exact=False).wait_for()
+
     await goal.get_by_role("button", name="标记完成").click()
     await goal.get_by_text("已完成", exact=True).wait_for()
+    await mobile_view("日程与计划")
+    await mobile.get_by_role("button", name="目标", exact=True).click()
+    await mobile.locator("li").filter(has_text="准备作品集").get_by_text(
+        "已完成", exact=True,
+    ).wait_for()
     await mobile_view(mobile_chat)
     await CONTINUITY["tick"](
         app, TickType.SCHEDULED_INTERACTION_CHECK,
@@ -118,7 +264,7 @@ async def personal_plans(desktop: Page, mobile: Page, app) -> None:
     await mobile.reload(wait_until="commit")
     await mobile.get_by_text("计划催促", exact=True).wait_for()
     assert await mobile.get_by_text("计划催促", exact=True).count() == 1
-    assert await mobile.get_by_text(title, exact=False).count() == 1
+    assert await mobile.get_by_text(f"你安排的「{title}」", exact=False).count() == 1
 
 
 async def main() -> None:
@@ -182,12 +328,17 @@ async def main() -> None:
                             "width": 1360, "height": 860,
                         })
                         await simulate(desktop, url, mobile=False)
-                        await branch_chat(desktop)
+                        desktop_branch = await branch_chat(desktop, mobile=False)
                         mobile = await browser.new_page(viewport={
                             "width": 390, "height": 844,
                         })
                         await simulate(mobile, url, mobile=True)
-                        await personal_plans(desktop, mobile, app)
+                        await branch_chat(mobile, mobile=True, existing=desktop_branch)
+                        await reply_disposition(desktop, mobile, app, model)
+                        await test_results(
+                            desktop, mobile, Path(directory) / REPORT_PATH,
+                        )
+                        await personal_plans(desktop, mobile, app, model)
                     finally:
                         await browser.close()
             finally:
@@ -197,7 +348,7 @@ async def main() -> None:
                 except subprocess.TimeoutExpired:
                     preview.kill()
                     preview.wait()
-    print("PASS: branch chat, companion simulation and desktop/mobile personal plans")
+    print("PASS: desktop/mobile reply decisions, branch chat, results, simulation and plans")
 
 
 if __name__ == "__main__":

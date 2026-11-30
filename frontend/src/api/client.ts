@@ -353,6 +353,8 @@ export type CalendarEvent = PlanFields & {
 };
 export type PersonalGoal = PlanFields & {
   kind: "short_goal" | "long_goal";
+  start: string | null;
+  end: string | null;
   checkpoint: string | null;
   progress: string;
 };
@@ -361,19 +363,33 @@ export type PersonalPlan = { id: string; version: number } & (
   CalendarEvent | (PersonalGoal & { progress_updated_at: number })
 );
 
-export function getPersonalPlans(signal?: AbortSignal): Promise<PersonalPlan[]> {
-  return request(`${BASE_URL}/api/plans`, { signal });
+function planForLocalInputs(item: PersonalPlan): PersonalPlan {
+  if (item.kind === "event") {
+    return { ...item, start: item.start.slice(0, 16), end: item.end.slice(0, 16) };
+  }
+  return {
+    ...item,
+    start: item.start?.slice(0, 16) ?? null,
+    end: item.end?.slice(0, 16) ?? null,
+    checkpoint: item.checkpoint?.slice(0, 16) ?? null,
+  };
 }
 
-export function savePersonalPlan(
+export async function getPersonalPlans(signal?: AbortSignal): Promise<PersonalPlan[]> {
+  const items = await request<PersonalPlan[]>(`${BASE_URL}/api/plans`, { signal });
+  return items.map(planForLocalInputs);
+}
+
+export async function savePersonalPlan(
   id: string, data: PlanInput, version?: number,
 ): Promise<PersonalPlan> {
   const query = version === undefined ? "" : `?version=${version}`;
-  return request(`${BASE_URL}/api/plans/${encodeURIComponent(id)}${query}`, {
+  const saved = await request<PersonalPlan>(`${BASE_URL}/api/plans/${encodeURIComponent(id)}${query}`, {
     method: "PUT",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(data),
   });
+  return planForLocalInputs(saved);
 }
 
 export async function deletePersonalPlan(id: string, version: number): Promise<void> {

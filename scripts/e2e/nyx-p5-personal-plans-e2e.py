@@ -187,9 +187,25 @@ async def trajectory(folder, clock, model):
         print("PASS calendar API, reply context and configured model"
               if model.real else "PASS calendar API and reply context", flush=True)
 
-        checkpoint_goal = {**goal, "checkpoint": checkpoint}
+        checkpoint_goal = {
+            **goal, "checkpoint": checkpoint, "start": clock.local(),
+            "end": clock.local(4 * 3600),
+        }
         checked = await put(client, checkpoint_id, checkpoint_goal)
-        await put(client, long_id, {"kind": "long_goal", "title": "山地训练"})
+        assert checked["start"].startswith(checkpoint_goal["start"])
+        assert checked["end"].startswith(checkpoint_goal["end"])
+        await put(client, checkpoint_id, {**checkpoint_goal, "start": None},
+                  checked["version"], status=422)
+        reversed_interval = {**checkpoint_goal, "end": checkpoint_goal["start"]}
+        await put(client, checkpoint_id, reversed_interval, checked["version"], status=422)
+        legacy = await put(client, checkpoint_id, {**goal, "checkpoint": checkpoint},
+                           checked["version"])
+        assert (legacy["start"], legacy["end"]) == (checked["start"], checked["end"])
+        checked = legacy
+        open_goal = await put(client, long_id, {
+            "kind": "long_goal", "title": "山地训练", "start": clock.local(),
+        })
+        assert open_goal["start"].startswith(clock.local()) and open_goal["end"] is None
         await put(client, combined_id, {
             **goal, "title": "作品集",
             "checkpoint": clock.local(stale_days["short_goal"] * SECONDS_PER_DAY),
@@ -270,6 +286,9 @@ async def trajectory(folder, clock, model):
         assert deleted.status_code == 204
         assert stale_id not in {item["id"] for item in (await client.get(PREFIX)).json()}
         clock.now = start + stale_days["long_goal"] * SECONDS_PER_DAY + 1
+        long_goal = next(item for item in (await client.get(PREFIX)).json()
+                         if item["id"] == long_id)
+        assert (long_goal["start"], long_goal["end"]) == (open_goal["start"], None)
         await assert_nudge(app, long_id, "stale", "山地训练")
         print("PASS restart deduplication, progress reset and deletion", flush=True)
 

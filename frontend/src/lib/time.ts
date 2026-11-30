@@ -27,8 +27,12 @@ function calendarAt(value: Date): Date {
   return new Date(value.getTime() + runtimePolicy.timezone.offset_hours * 60 * 60 * 1000);
 }
 
+export function localDateKey(value: Date): string {
+  return calendarAt(value).toISOString().slice(0, 10);
+}
+
 function sameLocalDate(a: Date, b: Date): boolean {
-  return calendarAt(a).toISOString().slice(0, 10) === calendarAt(b).toISOString().slice(0, 10);
+  return localDateKey(a) === localDateKey(b);
 }
 
 function startOfLocalDay(value: Date): number {

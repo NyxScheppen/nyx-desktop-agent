@@ -81,17 +81,32 @@ class CalendarEventInput(_PlanInput):
 
 class GoalInput(_PlanInput):
     kind: Literal["short_goal", "long_goal"]
+    start: str | None = None
+    end: str | None = None
     checkpoint: str | None = None
     progress: str = Field(
         default="", max_length=policy("initiative", "plans.progress_max_chars", int)
     )
 
-    @field_validator("checkpoint")
+    @field_validator("start", "end", "checkpoint")
     @classmethod
     def check_time(cls, value: str | None) -> str | None:
         if value is not None:
             _parse_time(value)
         return value
+
+    @model_validator(mode="after")
+    def check_interval(self) -> GoalInput:
+        if self.end is not None:
+            if self.start is None:
+                raise ValueError(
+                    policy("initiative", "plans.copy.goal_start_required", str)
+                )
+            if self.end <= self.start:
+                raise ValueError(
+                    policy("initiative", "plans.copy.invalid_goal_interval", str)
+                )
+        return self
 
 
 PlanInput = Annotated[CalendarEventInput | GoalInput, Field(discriminator="kind")]
@@ -113,8 +128,8 @@ class PersonalPlan:
 
     def overlaps(self, start: float, end: float) -> bool:
         return (
-            self.start_at is not None and self.end_at is not None
-            and self.start_at < end and self.end_at > start
+            self.kind == "event" and self.start_at is not None
+            and self.end_at is not None and self.start_at < end and self.end_at > start
         )
 
     def facts(self) -> dict[str, object]:
@@ -130,6 +145,8 @@ class PersonalPlan:
             }
         return {
             **facts,
+            "start": _local_time(self.start_at),
+            "end": _local_time(self.end_at),
             "checkpoint": _local_time(self.checkpoint_at),
             "progress": self.progress,
             "progress_updated_at": self.progress_at,
@@ -247,13 +264,23 @@ class PersonalPlans:
             start_at, end_at = _parse_time(data.start), _parse_time(data.end)
             remind = data.remind
         else:
+            start_at = _parse_time(data.start) if data.start is not None else None
+            end_at = _parse_time(data.end) if data.end is not None else None
             checkpoint_at = (
                 _parse_time(data.checkpoint) if data.checkpoint is not None else None
             )
             progress = data.progress.strip()
-        values = (data.kind, data.title, start_at, end_at, checkpoint_at, progress,
-                  int(remind), int(data.completed))
         async with self._write() as conn:
+            # Older clients update goals without sending the date fields.
+            if (
+                version is not None and isinstance(data, GoalInput)
+                and not data.model_fields_set.intersection({"start", "end"})
+            ):
+                existing = await self._get(identity)
+                if existing is not None and existing.kind != "event":
+                    start_at, end_at = existing.start_at, existing.end_at
+            values = (data.kind, data.title, start_at, end_at, checkpoint_at, progress,
+                      int(remind), int(data.completed))
             if version is None:
                 await conn.execute(
                     "INSERT INTO personal_plan "
@@ -366,8 +393,9 @@ class PersonalPlans:
             anchor = plan.start_at if plan.start_at is not None else plan.checkpoint_at
             hits = terms.intersection(text_tokens(plan.title))
             active_event = (
-                not plan.completed and plan.start_at is not None
-                and plan.end_at is not None and plan.start_at <= now < plan.end_at
+                plan.kind == "event" and not plan.completed
+                and plan.start_at is not None and plan.end_at is not None
+                and plan.start_at <= now < plan.end_at
             )
             matches_day = False
             if anchor is not None:

@@ -13,7 +13,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import httpx
-from playwright.async_api import Page, async_playwright
+from playwright.async_api import Locator, Page, async_playwright
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
@@ -196,31 +196,76 @@ async def personal_plans(desktop: Page, mobile: Page, app, model) -> None:
     grace = policy("initiative", "plans.event_grace_minutes", int)
     start = now - timedelta(minutes=grace + 2)
     end = now + timedelta(hours=1)
+
+    def calendar_day(page: Page, day: datetime) -> Locator:
+        name = f"{day.year}年{day.month}月{day.day}日"
+        return page.get_by_role("table").get_by_role("button", name=name)
+
     await mobile_view("日程与计划")
+    await mobile.get_by_role("button", name="上个月").click()
+    await mobile.get_by_role("button", name="下个月").click()
+    await mobile.get_by_role("button", name="今天", exact=True).click()
+    await calendar_day(mobile, start).click()
     await mobile.get_by_role("button", name="新增日程").click()
     await mobile.get_by_label("事项").fill(title)
-    await mobile.get_by_label("开始时间").fill(
-        start.replace(tzinfo=None).isoformat(timespec="minutes"),
-    )
-    await mobile.get_by_label("结束时间").fill(
-        end.replace(tzinfo=None).isoformat(timespec="minutes"),
-    )
+    await mobile.get_by_label("开始时间").fill(start.strftime("%H:%M"))
+    await mobile.get_by_label("结束时间").fill(end.strftime("%H:%M"))
+    default_end_date = await mobile.get_by_label("结束日期").input_value()
+    assert default_end_date == start.date().isoformat()
+    await mobile.get_by_label("结束日期").fill(end.date().isoformat())
     await mobile.get_by_label("开始后还没完成时提醒我").check()
     await mobile.get_by_role("button", name="保存", exact=True).click()
     await mobile.get_by_text(title, exact=True).wait_for()
+    selected_day = calendar_day(mobile, start)
+    assert await selected_day.get_attribute("aria-pressed") == "true"
+    assert "有日程" in (await selected_day.get_attribute("aria-label") or "")
     await mobile.get_by_role("button", name="目标", exact=True).click()
     await mobile.get_by_role("button", name="新增目标").click()
     await mobile.get_by_label("目标名称").fill("准备作品集")
     await mobile.get_by_label("目标周期").select_option("long_goal")
     await mobile.get_by_label("最新进展").fill("已经完成首页")
+    goal_start = now.replace(tzinfo=None).isoformat(timespec="minutes")
+    await mobile.get_by_label("开始时间", exact=True).fill(goal_start)
     await mobile.get_by_role("button", name="保存", exact=True).click()
     await mobile.get_by_text("准备作品集", exact=True).wait_for()
 
     await desktop.get_by_role("button", name="日程与计划", exact=True).click()
+    await calendar_day(desktop, start).click()
     await desktop.get_by_text(title, exact=True).wait_for()
     await desktop.get_by_role("button", name="目标", exact=True).click()
     goal = desktop.locator("li").filter(has_text="准备作品集")
     await goal.get_by_text("已经完成首页", exact=True).wait_for()
+    await goal.locator(f'time[datetime="{goal_start}"]').wait_for()
+    await goal.get_by_role("button", name="编辑").click()
+    goal_end = (now.replace(tzinfo=None) + timedelta(days=1)).isoformat(timespec="minutes")
+    await desktop.get_by_label("结束时间（可选）").fill(goal_end)
+    await desktop.get_by_role("button", name="保存", exact=True).click()
+    await goal.locator(f'time[datetime="{goal_end}"]').wait_for()
+
+    await mobile.get_by_role("button", name="日程", exact=True).click()
+    await mobile.get_by_role("button", name="今天", exact=True).click()
+    await mobile.get_by_role("button", name="下个月").click()
+    next_month = (now.replace(day=1) + timedelta(days=32)).replace(day=10)
+    following_day = next_month + timedelta(days=1)
+    overnight = "跨夜值班"
+    await calendar_day(mobile, next_month).click()
+    await mobile.get_by_role("button", name="新增日程").click()
+    await mobile.get_by_label("事项").fill(overnight)
+    await mobile.get_by_label("开始时间").fill("23:00")
+    await mobile.get_by_label("结束时间").fill("01:00")
+    await mobile.get_by_label("结束日期").fill(following_day.date().isoformat())
+    await mobile.get_by_role("button", name="保存", exact=True).click()
+    await mobile.get_by_text(overnight, exact=True).wait_for()
+    await calendar_day(mobile, following_day).click()
+    await mobile.get_by_text(overnight, exact=True).wait_for()
+    await calendar_day(mobile, following_day + timedelta(days=1)).click()
+    await mobile.get_by_text("这一天还没有日程。", exact=True).wait_for()
+    assert await mobile.get_by_text(overnight, exact=True).count() == 0
+    await calendar_day(mobile, following_day).click()
+    mobile.once("dialog", lambda dialog: dialog.accept())
+    overnight_item = mobile.locator("li").filter(has_text=overnight)
+    await overnight_item.get_by_role("button", name="删除").click()
+    await mobile.get_by_text(overnight, exact=True).wait_for(state="hidden")
 
     # Check the actual request sent to the model by an ordinary mobile chat.
     await mobile_view(mobile_chat)

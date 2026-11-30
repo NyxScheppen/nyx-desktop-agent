@@ -1,6 +1,8 @@
 .personal-plans {
   width: 100%;
+  max-width: 44rem;
   min-width: 0;
+  margin-inline: auto;
   padding: .75rem;
   align-self: flex-start;
   overflow-wrap: anywhere;
@@ -21,6 +23,128 @@
 
 .personal-plans__add {
   margin-inline-start: auto;
+  color: var(--parchment);
+  background: var(--accent);
+  border-color: var(--accent);
+}
+
+.personal-plans__add:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--accent) 88%, var(--ink));
+}
+
+.personal-plans__calendar,
+.personal-plans__agenda[aria-labelledby] {
+  margin-top: .85rem;
+  padding: clamp(.6rem, 2vw, 1rem);
+  border: 1px solid color-mix(in srgb, var(--ink) 25%, transparent);
+  border-radius: .6rem;
+  background: color-mix(in srgb, var(--parchment) 88%, var(--parchment-deep));
+}
+
+.personal-plans__calendar-header,
+.personal-plans__agenda-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: .45rem .75rem;
+}
+
+.personal-plans__calendar-header h3,
+.personal-plans__agenda-header h3 {
+  margin: 0;
+  font-size: 1.05rem;
+}
+
+.personal-plans__month-controls {
+  display: flex;
+  gap: .25rem;
+}
+
+.personal-plans__month-controls button {
+  min-width: 2.1rem;
+  min-height: 2.1rem;
+  padding: .15rem .45rem;
+}
+
+.personal-plans__month-controls button[aria-label] {
+  font-size: 1.25rem;
+  line-height: 1;
+}
+
+.personal-plans__calendar table {
+  width: 100%;
+  margin-top: .45rem;
+  table-layout: fixed;
+  text-align: center;
+  border-collapse: collapse;
+  font-variant-numeric: tabular-nums;
+}
+
+.personal-plans__calendar th {
+  padding-block: .35rem;
+  color: var(--ink-soft);
+  font-size: .8rem;
+  font-weight: normal;
+}
+
+.personal-plans__calendar td {
+  padding: .05rem;
+}
+
+.personal-plans__calendar td button {
+  position: relative;
+  width: 100%;
+  min-height: 2.65rem;
+  padding: 0 0 .25rem;
+  border: 1px solid transparent;
+  border-radius: .4rem;
+  color: var(--ink);
+  background: transparent;
+  font-size: .95rem;
+}
+
+.personal-plans__calendar td button:hover:not(:disabled, [aria-pressed="true"]) {
+  background: var(--parchment-deep);
+}
+
+.personal-plans__calendar td .is-outside-month {
+  color: var(--ink-soft);
+}
+
+.personal-plans__calendar td button[aria-current="date"] {
+  border-color: var(--accent);
+  font-weight: bold;
+}
+
+.personal-plans__calendar td button[aria-pressed="true"] {
+  background: var(--accent);
+  color: var(--parchment);
+}
+
+.personal-plans__day-dot {
+  position: absolute;
+  left: 50%;
+  bottom: .38rem;
+  width: .3rem;
+  height: .3rem;
+  border-radius: 50%;
+  background: var(--accent);
+  transform: translateX(-50%);
+}
+
+[aria-pressed="true"] > .personal-plans__day-dot {
+  background: currentColor;
+}
+
+.personal-plans__agenda-header time,
+.personal-plans__empty {
+  font-size: .875rem;
+  color: var(--ink-soft);
+}
+
+.personal-plans__empty {
+  margin: 1rem 0 .25rem;
 }
 
 .personal-plans__form fieldset {
@@ -40,6 +164,19 @@
 .personal-plans__form label :is(input:not([type="checkbox"]), select, textarea) {
   width: 100%;
   min-width: 0;
+  min-height: 2.25rem;
+  padding: .3rem .45rem;
+  border: 1px solid color-mix(in srgb, var(--ink) 30%, transparent);
+  border-radius: .3rem;
+  color: var(--ink);
+  background: var(--parchment);
+  font: inherit;
+}
+
+.personal-plans__times {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 8rem), 1fr));
+  gap: .55rem;
 }
 
 .personal-plans__form textarea {
@@ -62,6 +199,10 @@
 .personal-plans__list li {
   padding: .75rem 0;
   border-top: 1px solid var(--rule, currentColor);
+}
+
+.personal-plans__list li:last-child {
+  padding-bottom: 0;
 }
 
 .personal-plans__list p {

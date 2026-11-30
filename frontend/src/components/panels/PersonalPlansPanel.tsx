@@ -1,21 +1,113 @@
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import { useEffect, useId, useRef, useState, type FormEvent } from "react";
 import frontendPolicy from "../../../../nyx/settings/frontend.json";
 import initiativePolicy from "../../../../nyx/settings/initiative.json";
 import { captureScope, isScopeCurrent } from "../../api/characterScope";
 import {
   ApiRequestError, deletePersonalPlan, getPersonalPlans, savePersonalPlan,
-  type PersonalPlan, type PlanInput,
+  type CalendarEvent, type PersonalPlan, type PlanInput,
 } from "../../api/client";
-import { formatDateTime } from "../../lib/time";
+import { formatDateTime, localDateKey } from "../../lib/time";
 import "./personalPlans.css";
 
 const copy = frontendPolicy.copy.PersonalPlans;
 const limits = initiativePolicy.plans;
+const weekdays = frontendPolicy.frontend.time.WEEKDAYS;
+const mondayFirst = [...weekdays.slice(1), weekdays[0]];
+const monthFormat = new Intl.DateTimeFormat("zh-CN", {
+  year: "numeric", month: "long", timeZone: "UTC",
+});
+const dayFormat = new Intl.DateTimeFormat("zh-CN", {
+  year: "numeric", month: "long", day: "numeric", weekday: "long", timeZone: "UTC",
+});
 
 type Draft = { id: string; version?: number; data: PlanInput };
 
+function calendarDate(day: string): Date {
+  return new Date(`${day}T00:00:00Z`);
+}
+
+function dateKey(date: Date): string {
+  return date.toISOString().slice(0, 10);
+}
+
+function overlapsDay(event: CalendarEvent, day: string): boolean {
+  const tomorrow = calendarDate(day);
+  tomorrow.setUTCDate(tomorrow.getUTCDate() + 1);
+  return event.start < `${dateKey(tomorrow)}T00:00` && event.end > `${day}T00:00`;
+}
+
+function MonthCalendar({ day, events, disabled, onSelect }: {
+  day: string;
+  events: CalendarEvent[] | undefined;
+  disabled: boolean;
+  onSelect: (day: string) => void;
+}) {
+  const title = useId();
+  const today = localDateKey(new Date());
+  const first = calendarDate(day);
+  first.setUTCDate(1);
+  const previous = new Date(first);
+  previous.setUTCMonth(previous.getUTCMonth() - 1);
+  const next = new Date(first);
+  next.setUTCMonth(next.getUTCMonth() + 1);
+  const last = new Date(next);
+  last.setUTCDate(0);
+  const leading = (first.getUTCDay() + mondayFirst.length - 1) % mondayFirst.length;
+  const weekCount = Math.ceil((leading + last.getUTCDate()) / mondayFirst.length);
+
+  return (
+    <section className="personal-plans__calendar" aria-labelledby={title}>
+      <header className="personal-plans__calendar-header">
+        <h3 id={title}>{monthFormat.format(first)}</h3>
+        <div className="personal-plans__month-controls">
+          <button type="button" aria-label={copy.previous_month} disabled={disabled}
+            onClick={() => onSelect(dateKey(previous))}>‹</button>
+          <button type="button" disabled={disabled} onClick={() => onSelect(today)}>{copy.today}</button>
+          <button type="button" aria-label={copy.next_month} disabled={disabled}
+            onClick={() => onSelect(dateKey(next))}>›</button>
+        </div>
+      </header>
+      <table aria-labelledby={title}>
+        <thead><tr>
+          {mondayFirst.map((weekday) => <th key={weekday} scope="col">{weekday}</th>)}
+        </tr></thead>
+        <tbody>
+          {Array.from({ length: weekCount }, (_, week) => (
+            <tr key={week}>
+              {mondayFirst.map((weekday, column) => {
+                const date = new Date(first);
+                date.setUTCDate(1 - leading + week * mondayFirst.length + column);
+                const key = dateKey(date);
+                const scheduled = events?.some((event) => overlapsDay(event, key));
+                const label = dayFormat.format(date);
+                return (
+                  <td key={weekday}>
+                    <button type="button" disabled={disabled}
+                      aria-label={scheduled ? `${label} · ${copy.scheduled_day}` : label}
+                      aria-pressed={key === day} aria-current={key === today ? "date" : undefined}
+                      className={date.getUTCMonth() === first.getUTCMonth() ? undefined : "is-outside-month"}
+                      onClick={() => onSelect(key)}>
+                      {date.getUTCDate()}
+                      {scheduled && <span className="personal-plans__day-dot" aria-hidden="true" />}
+                    </button>
+                  </td>
+                );
+              })}
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </section>
+  );
+}
+
+function eventTimeLabel(value: string, day: string): string {
+  return value.slice(0, 10) === day ? value.slice(11) : value.replace("T", " ");
+}
+
 export default function PersonalPlansPanel() {
   const [tab, setTab] = useState<"events" | "goals">("events");
+  const [day, setDay] = useState(() => localDateKey(new Date()));
   const [items, setItems] = useState<PersonalPlan[] | null>(null);
   const [draft, setDraft] = useState<Draft | null>(null);
   const [error, setError] = useState("");
@@ -58,6 +150,7 @@ export default function PersonalPlansPanel() {
         const remaining = (current ?? []).filter((item) => item.id !== id);
         return saved ? [...remaining, saved] : remaining;
       });
+      if (saved?.kind === "event" && !overlapsDay(saved, day)) setDay(saved.start.slice(0, 10));
       setDraft(null);
     } catch (reason) {
       if (!isCurrent()) return;
@@ -87,8 +180,8 @@ export default function PersonalPlansPanel() {
     }
     const base = { title: "", completed: limits.completed_default };
     const data: PlanInput = tab === "events"
-      ? { ...base, kind: "event", start: "", end: "", remind: limits.event_nudge_default }
-      : { ...base, kind: "short_goal", checkpoint: null, progress: "" };
+      ? { ...base, kind: "event", start: `${day}T`, end: `${day}T`, remind: limits.event_nudge_default }
+      : { ...base, kind: "short_goal", start: null, end: null, checkpoint: null, progress: "" };
     setDraft({ id: crypto.randomUUID(), data });
   }
 
@@ -104,6 +197,16 @@ export default function PersonalPlansPanel() {
       setError(limits.copy.invalid_interval);
       return;
     }
+    if (data.kind !== "event" && data.end) {
+      if (!data.start) {
+        setError(limits.copy.goal_start_required);
+        return;
+      }
+      if (data.end <= data.start) {
+        setError(limits.copy.invalid_goal_interval);
+        return;
+      }
+    }
     void mutate(() => savePersonalPlan(id, data, version), id);
   }
 
@@ -112,8 +215,11 @@ export default function PersonalPlansPanel() {
   const goals = items?.filter((item) => item.kind !== "event")
     .sort((a, b) => Number(a.completed) - Number(b.completed)
       || b.progress_updated_at - a.progress_updated_at);
-  const visible = tab === "events" ? events : goals;
+  const visible = tab === "events" ? events?.filter((item) => overlapsDay(item, day)) : goals;
   const data = draft?.data;
+  const [startDate, startTime] = data?.kind === "event" ? data.start.split("T") : [];
+  const [endDate, endTime] = data?.kind === "event" ? data.end.split("T") : [];
+  const agendaTitle = useId();
 
   return (
     <div className="personal-plans">
@@ -128,10 +234,10 @@ export default function PersonalPlansPanel() {
             {copy[key]}
           </button>
         ))}
-        {items !== null && (
+        {items !== null && tab === "goals" && (
           <button type="button" className="personal-plans__add" disabled={busy || !!draft}
             onClick={() => startEdit()}>
-            {tab === "events" ? copy.add_event : copy.add_goal}
+            {copy.add_goal}
           </button>
         )}
       </div>
@@ -141,6 +247,23 @@ export default function PersonalPlansPanel() {
           {copy.retry}
         </button>
         : <p role="status">{copy.loading}</p>)}
+      {tab === "events" && (
+        <MonthCalendar day={day} events={events} disabled={busy || !!draft} onSelect={setDay} />
+      )}
+      <section className="personal-plans__agenda"
+        aria-labelledby={tab === "events" ? agendaTitle : undefined}>
+      {tab === "events" && (
+        <header className="personal-plans__agenda-header">
+          <div>
+            <h3 id={agendaTitle}>{copy.daily_schedule}</h3>
+            <time dateTime={day}>{dayFormat.format(calendarDate(day))}</time>
+          </div>
+          <button type="button" className="personal-plans__add" disabled={items === null || busy || !!draft}
+            onClick={() => startEdit()}>
+            {copy.add_event}
+          </button>
+        </header>
+      )}
       {data && draft && (
         <form ref={form} className="personal-plans__form" onSubmit={submit}>
           <fieldset disabled={busy}>
@@ -154,18 +277,34 @@ export default function PersonalPlansPanel() {
             {data.kind === "event" ? (
               <>
                 <p className="personal-plans__hint">{copy.timezone}</p>
-                <label>{copy.event_start}
-                  <input type="datetime-local" value={data.start} required
-                    onChange={(event) => setDraft({
-                      ...draft, data: { ...data, start: event.target.value },
-                    })} />
-                </label>
-                <label>{copy.event_end}
-                  <input type="datetime-local" value={data.end} required min={data.start || undefined}
-                    onChange={(event) => setDraft({
-                      ...draft, data: { ...data, end: event.target.value },
-                    })} />
-                </label>
+                <div className="personal-plans__times">
+                  {draft.version !== undefined && (
+                    <label>{copy.event_start_date}
+                      <input type="date" value={startDate} required
+                        onChange={(event) => setDraft({
+                          ...draft, data: { ...data, start: `${event.target.value}T${startTime}` },
+                        })} />
+                    </label>
+                  )}
+                  <label>{copy.event_start}
+                    <input type="time" value={startTime} required
+                      onChange={(event) => setDraft({
+                        ...draft, data: { ...data, start: `${startDate}T${event.target.value}` },
+                      })} />
+                  </label>
+                  <label>{copy.event_end}
+                    <input type="time" value={endTime} required
+                      onChange={(event) => setDraft({
+                        ...draft, data: { ...data, end: `${endDate}T${event.target.value}` },
+                      })} />
+                  </label>
+                  <label>{copy.event_end_date}
+                    <input type="date" value={endDate} required min={startDate || undefined}
+                      onChange={(event) => setDraft({
+                        ...draft, data: { ...data, end: `${event.target.value}T${endTime}` },
+                      })} />
+                  </label>
+                </div>
                 <label className="personal-plans__check">
                   <input type="checkbox" checked={data.remind}
                     onChange={(event) => setDraft({
@@ -186,6 +325,19 @@ export default function PersonalPlansPanel() {
                   </select>
                 </label>
                 <p className="personal-plans__hint">{copy.timezone}</p>
+                <label>{copy.event_start}
+                  <input type="datetime-local" value={data.start ?? ""}
+                    required={draft.version === undefined || !!data.end}
+                    onChange={(event) => setDraft({
+                      ...draft, data: { ...data, start: event.target.value || null },
+                    })} />
+                </label>
+                <label>{copy.goal_end}
+                  <input type="datetime-local" value={data.end ?? ""} min={data.start ?? undefined}
+                    onChange={(event) => setDraft({
+                      ...draft, data: { ...data, end: event.target.value || null },
+                    })} />
+                </label>
                 <label>{copy.checkpoint}
                   <input type="datetime-local" value={data.checkpoint ?? ""}
                     onChange={(event) => setDraft({
@@ -208,7 +360,7 @@ export default function PersonalPlansPanel() {
         </form>
       )}
       {visible?.length === 0 && !draft && (
-        <p>{tab === "events" ? copy.no_events : copy.no_goals}</p>
+        <p className="personal-plans__empty">{tab === "events" ? copy.no_events : copy.no_goals}</p>
       )}
       <ul className="personal-plans__list">
         {visible?.map((item) => (
@@ -220,12 +372,18 @@ export default function PersonalPlansPanel() {
             </div>
             {item.kind === "event" ? (
               <p>
-                <time dateTime={item.start}>{item.start.replace("T", " ")}</time>
+                <time dateTime={item.start}>{eventTimeLabel(item.start, day)}</time>
                 {" – "}
-                <time dateTime={item.end}>{item.end.replace("T", " ")}</time>
+                <time dateTime={item.end}>{eventTimeLabel(item.end, day)}</time>
               </p>
             ) : (
               <>
+                {item.start && <p>{copy.event_start} <time dateTime={item.start}>
+                  {item.start.replace("T", " ")}
+                </time></p>}
+                {item.end && <p>{copy.event_end} <time dateTime={item.end}>
+                  {item.end.replace("T", " ")}
+                </time></p>}
                 {item.checkpoint && <p>{copy.checkpoint} <time dateTime={item.checkpoint}>
                   {item.checkpoint.replace("T", " ")}
                 </time></p>}
@@ -256,6 +414,7 @@ export default function PersonalPlansPanel() {
           </li>
         ))}
       </ul>
+      </section>
     </div>
   );
 }

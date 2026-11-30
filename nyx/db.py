@@ -579,7 +579,9 @@ class Database:
         return self._transaction_state.get()
 
     @asynccontextmanager
-    async def transaction(self) -> AsyncGenerator[Connection, None]:
+    async def transaction(
+        self, *, write: bool = False,
+    ) -> AsyncGenerator[Connection, None]:
         """Run one bounded local transaction under the shared DB lock."""
         if self.in_transaction:
             raise RuntimeError("不允许嵌套 Database.transaction()")
@@ -603,9 +605,13 @@ class Database:
             try:
                 # BEGIN may have reached the driver when cancellation arrives.
                 # Its cleanup must share the same rollback boundary as the body.
+                # In WAL mode another writer can invalidate a deferred read
+                # snapshot before it upgrades to a write.
+                immediate = write and isinstance(self.conn, aiosqlite.Connection)
+                statement = "BEGIN IMMEDIATE" if immediate else "BEGIN"
                 try:
                     await asyncio.wait_for(
-                        self.conn.execute("BEGIN"), timeout=self.operation_timeout
+                        self.conn.execute(statement), timeout=self.operation_timeout
                     )
                 except TimeoutError as error:
                     raise DatabaseOperationTimeout("DB begin timed out") from error

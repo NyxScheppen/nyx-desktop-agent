@@ -44,7 +44,7 @@ class TransportOutbox:
 
     async def scan(self) -> None:
         """Enqueue a bounded committed range and move its cursor atomically."""
-        async with self._db.transaction() as conn:
+        async with self._db.transaction(write=True) as conn:
             rows = list(
                 await (
                     await conn.execute(
@@ -85,7 +85,7 @@ class TransportOutbox:
 
     async def claim(self) -> Event | None:
         """Only the oldest unsent event can hold a sending lease."""
-        async with self._db.transaction() as conn:
+        async with self._db.transaction(write=True) as conn:
             row = await (
                 await conn.execute(
                     "SELECT o.status, o.available_at, o.lease_until, e.* "
@@ -175,7 +175,7 @@ class TransportOutbox:
 
     async def retry(self, event_id: str, error: str) -> None:
         """Keep the failed head queued with capped exponential backoff."""
-        async with self._db.transaction() as conn:
+        async with self._db.transaction(write=True) as conn:
             row = await (
                 await conn.execute(
                     "SELECT attempts FROM transport_outbox "

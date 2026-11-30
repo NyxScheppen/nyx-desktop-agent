@@ -108,7 +108,7 @@ class Branches:
         name: str | None = None,
         before_turn: bool = False,
     ) -> ConversationBranch:
-        async with self.db.transaction():
+        async with self.db.transaction(write=True):
             existing = await self._find(identity)
             if existing is not None:
                 return self._check_fork(

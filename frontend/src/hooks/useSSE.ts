@@ -11,6 +11,7 @@ import { parseSseEvent, type ConnectionState, type SseEvent } from "../types/api
 // dispatchEvent 分发表，否则新类型帧被浏览器静默丢弃。
 const EVENT_TYPES = [
   "user_message",
+  "reply_disposition",
   "annotation_feedback",
   "clock_tick",
   "observation_state",

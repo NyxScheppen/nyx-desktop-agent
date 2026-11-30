@@ -71,6 +71,7 @@ type ChatState = {
   replyTargetId: string | null;
   serverTimeOffset: number;
   addUserMessage: (e: UserMessageEvent) => void;
+  settleReplyWait: (id: string) => void;
   addSpeak: (e: TextEvent<"speak">, preloaded?: boolean) => void;
   addAsk: (e: TextEvent<"ask">, preloaded?: boolean) => void;
   addThink: (e: TextEvent<"think">, preloaded?: boolean) => void;
@@ -91,6 +92,7 @@ type ChatState = {
 // 历史回填的事件类型：只拉文本类，其余（emotion_update 等）不进对话。
 const HISTORY_TYPES = [
   "user_message",
+  "reply_disposition",
   "speak",
   "ask",
   "think",
@@ -164,7 +166,7 @@ function closeMissingHistoricalQuestions(
 // BackendEvent（event_log）→ ChatMessage：user_message 读 content.message、文本事件读 content.content。
 // 字段非 string 则丢弃（与 append 一致的收窄校验）。
 function toChatMessage(e: BackendEvent): ChatMessage | null {
-  if (e.type === "annotation_feedback") return null;
+  if (e.type === "annotation_feedback" || e.type === "reply_disposition") return null;
   if ((e.type === "speak" || e.type === "ask") && !hasValidReplyCoverage(e.content, e.correlation_id)) return null;
   const isUser = e.type === "user_message";
   const isQuestion = e.type === "reading_question";
@@ -250,6 +252,11 @@ export const useChatStore = create<ChatState>((set, get) => {
       };
       timers.set(id, setTimeout(check, Math.max(0, item.deadline - performance.now())));
     }
+    refreshWaiting();
+  };
+  const settleReplyWait = (id: string) => {
+    completed.add(id);
+    removePending(id);
     refreshWaiting();
   };
   const coverReply = (e: TextEvent<"speak"> | TextEvent<"ask">) => {
@@ -409,6 +416,7 @@ export const useChatStore = create<ChatState>((set, get) => {
       append(e, "user", "message");
       addPending(e.event_id);
     },
+    settleReplyWait,
     addSpeak: finishReply,
     addAsk: finishReply,
     addThink: (e, preloaded) => append(e, "nyx", "think", preloaded),
@@ -496,7 +504,11 @@ export const useChatStore = create<ChatState>((set, get) => {
         const merged = byType.flat().sort((a, b) => a.timestamp - b.timestamp);
         for (const e of merged) if (e.type === "user_message") knownInputs.add(e.id);
         for (const e of merged) {
-          if (e.type === "speak" || e.type === "ask") {
+          if (e.type === "reply_disposition") {
+            if (e.content.decision === "recorded" || e.content.decision === "deferred") {
+              settleReplyWait(e.correlation_id);
+            }
+          } else if (e.type === "speak" || e.type === "ask") {
             const reply = { ...e.content, event: e.type, event_id: e.id,
               correlation_id: e.correlation_id, timestamp: e.timestamp } as TextEvent<"speak"> | TextEvent<"ask">;
             if (typeof reply.content === "string" && isValidTimestamp(reply.timestamp)) coverReply(reply);

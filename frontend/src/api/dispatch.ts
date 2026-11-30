@@ -32,7 +32,8 @@ export function dispatchEvent(e: SseEvent, replaying = false): void {
   // Historical chat still restores coverage/pending state. Snapshot modules are
   // synchronized once at the boundary; old announcements should not reappear.
   if (replaying && !["speak", "ask", "think", "initiate_chat", "user_message",
-    "annotation_feedback", "reading_question", "reading_progress"].includes(e.event)) return;
+    "reply_disposition", "annotation_feedback", "reading_question",
+    "reading_progress"].includes(e.event)) return;
   switch (e.event) {
     case "behavior_reflection":
     case "behavior_progress":
@@ -52,6 +53,8 @@ export function dispatchEvent(e: SseEvent, replaying = false): void {
       return useChatStore.getState().addInitiateChat(e, replaying);
     case "user_message":
       return useChatStore.getState().addUserMessage(e);
+    case "reply_disposition":
+      return useChatStore.getState().settleReplyWait(e.correlation_id);
     case "annotation_feedback":
       return useChatStore.getState().addAnnotationFeedback(e);
     case "emotion_update":

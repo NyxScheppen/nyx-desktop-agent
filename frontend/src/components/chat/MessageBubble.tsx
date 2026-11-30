@@ -50,8 +50,7 @@ export default function MessageBubble({ message, ready, onTyped, onOpenBook }: M
     message.question_status === "waiting";
   const isQuestion = isWaitingInteraction &&
     (kind === "ask" || kind === "reading_question");
-  const isTimedInteraction = isWaitingInteraction &&
-    (kind === "ask" || kind === "reading_question" || kind === "initiate_chat");
+  const isTimedInteraction = isWaitingInteraction && message.expires_at !== undefined;
   const canSelectInteraction = isTimedInteraction;
 
   useEffect(() => {
@@ -97,7 +96,7 @@ export default function MessageBubble({ message, ready, onTyped, onOpenBook }: M
         ref={contentRef}
         className="message-bubble__content"
         title={kind === "speak" ? frontendPolicy.copy.MessageBubble.text : undefined}
-        onClick={kind === "speak" && ready && (!typewrite || done) ? () => {
+        onClick={kind === "speak" && !isWaitingInteraction && ready && (!typewrite || done) ? () => {
           const selection = window.getSelection();
           if (selection && !selection.isCollapsed) {
             if (selection.rangeCount !== 1) return;

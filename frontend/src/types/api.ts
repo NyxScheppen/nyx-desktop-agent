@@ -108,6 +108,11 @@ export type TextEvent<T extends TextEventType> = SseBase & {
   reply_to_event_ids?: string[];
 };
 
+type ReplyDispositionEvent = SseBase & {
+  event: "reply_disposition";
+  decision: "recorded" | "deferred";
+};
+
 export type ChatPendingSnapshot = {
   server_now: number;
   items: { event_id: string; timestamp: number;
@@ -252,6 +257,7 @@ export type SseEvent =
   | TextEvent<"think">
   | TextEvent<"mutter">
   | TextEvent<"initiate_chat">
+  | ReplyDispositionEvent
   | UserMessageEvent
   | AnnotationFeedbackEvent
   | EmotionUpdateEvent
@@ -321,6 +327,12 @@ export function parseSseEvent(type: string, data: unknown): SseEvent | null {
     return null;
   }
   const base = { event_id, correlation_id, timestamp };
+  if (type === "reply_disposition") {
+    const decision = data.decision;
+    return correlation_id && (decision === "recorded" || decision === "deferred")
+      ? { ...base, event: type, decision }
+      : null;
+  }
   if (["speak", "ask", "think", "mutter", "initiate_chat"].includes(type)) {
     if ((type === "speak" || type === "ask") && !hasValidReplyCoverage(data, correlation_id)) return null;
     return typeof data.content === "string"
@@ -415,9 +427,10 @@ export type DesireStatus =
   | "suppressed";
 
 export type Goal = {
-  action: "read" | "write" | "observe"; // GoalAction
+  action: "read" | "write" | "observe" | "converse" | "rest"; // GoalAction
   count: number;
   topic: string | null;
+  completion_condition: string | null;
 };
 
 export type ShortTermDesire = {

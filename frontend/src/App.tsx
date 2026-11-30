@@ -195,6 +195,7 @@ function ConnectedApp({ mobile }: { mobile: boolean }) {
                 onSwitch={(nextView) => {
                   setView(nextView);
                   setReaderOpen(false);
+                  setBranchesOpen(false);
                 }}
                 onOpenSettings={() => {
                   setView("settings");
@@ -215,7 +216,8 @@ function ConnectedApp({ mobile }: { mobile: boolean }) {
                       aria-expanded={branchesOpen}
                       onClick={() => setBranchesOpen((open) => !open)}
                     >
-                      {expressionPolicy.conversation_branches.copy.title}
+                      {branchesOpen ? expressionPolicy.conversation_branches.copy.back_to_chat
+                        : expressionPolicy.conversation_branches.copy.title}
                     </button>
                     <button
                       type="button"

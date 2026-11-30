@@ -54,14 +54,18 @@ export default function ConversationBranches() {
     }
   }
 
-  useEffect(() => {
-    mounted.current = true;
+  function refresh(branch: string | null) {
     void run(async (current) => {
       const available = await getConversationBranches();
       if (!current()) return;
       setBranches(available);
-      await load(null, current);
+      await load(branch, current);
     });
+  }
+
+  useEffect(() => {
+    mounted.current = true;
+    refresh(null);
     return () => { mounted.current = false; };
   }, []);
 
@@ -130,10 +134,11 @@ export default function ConversationBranches() {
             </option>
           ))}
         </select>
-        <button type="button" disabled={busy} onClick={() => { void run((current) => load(selected, current)); }}>
+        <button type="button" disabled={busy} onClick={() => refresh(selected)}>
           {copy.refresh}
         </button>
       </div>
+      <p className="conversation-branches__help">{copy.help}</p>
       <div className="conversation-branches__history" ref={history}>
         {hasMore && turns[0] && (
           <button type="button" disabled={busy}
@@ -141,7 +146,7 @@ export default function ConversationBranches() {
             {copy.earlier}
           </button>
         )}
-        {!busy && turns.length === 0 && <p>{copy.empty_history}</p>}
+        {!busy && !error && turns.length === 0 && <p>{copy.empty_history}</p>}
         {turns.map((turn) => (
           <article key={turn.id} className="conversation-branches__turn">
             <time dateTime={new Date(turn.timestamp * 1000).toISOString()}>

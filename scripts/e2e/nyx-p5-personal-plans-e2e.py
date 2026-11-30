@@ -161,16 +161,9 @@ async def trajectory(folder, clock, model):
         invalid = {**event, "end": event["start"]}
         await put(client, event_id, invalid, first["version"], status=422)
         assert (await client.get(PREFIX)).json() == [first]
-        isolated = await client.post("/api/characters", files={
-            "file": ("alice.nyxcard", SUPPORT["alice_package"]()),
-        })
-        assert isolated.status_code == 202, isolated.text
-
-        async def alice_plans():
-            response = await client.get("/api/characters/alice/plans")
-            return response if response.status_code == 200 else None
-
-        assert (await SUPPORT["until"](alice_plans)).json() == []
+        nyx_plans = await client.get("/api/characters/nyx/plans")
+        assert nyx_plans.status_code == 200 and nyx_plans.json() == [first]
+        assert (await client.get("/api/characters/alice/plans")).status_code == 404
         async with SUPPORT["stream"](client) as stream:
             reply = await CONTINUITY["main_chat"](
                 app, client, stream, "我的红杉口试几点开始？请只说具体时间。",

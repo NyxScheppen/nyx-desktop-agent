@@ -109,6 +109,58 @@ export function getAcceptanceReport(signal: AbortSignal): Promise<AcceptanceRepo
   return request(BASE_URL + "/api/e2e-report", { signal, cache: "no-store" });
 }
 
+export type SandboxSnapshot = {
+  session: string;
+  started_at: number;
+  now: number;
+  messages: {
+    id: string;
+    timestamp: number;
+    correlation_id: string;
+    type: "user_message" | "think" | "speak" | "ask" | "initiate_chat" | "mutter";
+    content: { message?: string; content?: string };
+  }[];
+  activities: Activity[];
+  memories: Memory[];
+  reflections: { id: string; created_at: number; summary: string }[];
+  behavior_reflections: { id: string; created_at: number; summary?: string }[];
+  desires: DesireState;
+  eval: EvalRecord[];
+  tokens: EvalStats;
+};
+
+export function setSandboxVisibility(visible: boolean): Promise<{ visible: boolean }> {
+  return request(BASE_URL + "/api/sandbox/visibility", {
+    method: "PUT",
+    headers: { "Content-Type": "application/json", "X-Nyx-Client": "desktop" },
+    body: JSON.stringify({ visible }),
+  });
+}
+
+export function startSandbox(): Promise<SandboxSnapshot> {
+  return request(BASE_URL + "/api/sandbox", { method: "POST" });
+}
+
+export function getSandbox(session: string, signal: AbortSignal): Promise<SandboxSnapshot> {
+  return request(BASE_URL + "/api/sandbox/" + encodeURIComponent(session), { signal });
+}
+
+export function sandboxAction(
+  session: string, operation: "tick" | "chat", requestId: string, message?: string,
+): Promise<SandboxSnapshot> {
+  return request(BASE_URL + "/api/sandbox/" + encodeURIComponent(session) + "/" + operation, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ request_id: requestId, message }),
+  });
+}
+
+export function getSandboxPrompt(session: string, id: string): Promise<LlmPromptMessage[] | null> {
+  return request(
+    BASE_URL + "/api/sandbox/" + encodeURIComponent(session) + "/eval/" + encodeURIComponent(id) + "/prompt",
+  );
+}
+
 export function saveInitiativeSettings(cooldownMinutes: number, signal: AbortSignal): Promise<{ cooldown_minutes: number }> {
   return request(`${BASE_URL}/api/initiative/settings`, {
     method: "PUT",
@@ -141,6 +193,7 @@ export type ConversationBranch = {
   cut_turn_id: string;
   head_turn_id: string;
   created_at: number;
+  name: string | null;
 };
 
 export type ConversationTurn = {
@@ -149,6 +202,8 @@ export type ConversationTurn = {
   timestamp: number;
   inputs: { id: string; text: string }[];
   reply: string;
+  reply_kind: "speak" | "ask" | null;
+  annotation: ReplyAnnotation | null;
 };
 
 export function getConversationBranches(): Promise<ConversationBranch[]> {
@@ -167,22 +222,24 @@ export function getConversationTurns(branch: string | null, before?: number): Pr
 }
 
 export function forkConversation(
-  requestId: string, parent: string | null, cutTurn: string,
+  requestId: string, parent: string | null, cutTurn: string, name: string, beforeTurn: boolean,
 ): Promise<ConversationBranch> {
   return request(BASE_URL + "/api/chat/branches", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ request_id: requestId, parent_id: parent, cut_turn_id: cutTurn }),
+    body: JSON.stringify({
+      request_id: requestId, parent_id: parent, cut_turn_id: cutTurn, name, before_turn: beforeTurn,
+    }),
   });
 }
 
 export function sendConversationBranch(
-  branch: string, requestId: string, head: string, message: string,
+  branch: string, requestId: string, head: string, message: string, annotation?: ReplyAnnotation,
 ): Promise<ConversationTurn> {
   return request(BASE_URL + "/api/chat/branches/" + encodeURIComponent(branch) + "/turns", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ request_id: requestId, expected_head: head, message }),
+    body: JSON.stringify({ request_id: requestId, expected_head: head, message, annotation }),
   });
 }
 
@@ -548,35 +605,21 @@ export async function deleteBookmark(id: string): Promise<void> {
 
 // ---- eval 记账----
 
-export async function getEvalRecent(limit = 5, offset = 0): Promise<EvalRecord[]> {
-  return request<EvalRecord[]>(
-    `${BASE_URL}/api/eval/recent?limit=${limit}&offset=${offset}`,
-  );
-}
-
-export async function getEvalTotalTokens(): Promise<EvalStats> {
-  return request<EvalStats>(`${BASE_URL}/api/eval/total_tokens`);
-}
-
-export async function getEvalPrompt(
-  recordId: string,
-): Promise<LlmPromptMessage[] | null> {
-  return request<LlmPromptMessage[] | null>(
-    `${BASE_URL}/api/eval/${encodeURIComponent(recordId)}/prompt`,
-    { cache: "no-store" },
-  );
-}
-
 export type CharacterRecord = {
   id: string; name: string;
   status: "STARTING" | "RUNNING" | "FAILED" | "STOPPING" | "ARCHIVED";
   error: string | null; sync_error: string | null; assets: Record<string, string>;
 };
-export type CharacterRegistry = {
-  characters: CharacterRecord[]; current_id: string; selection_revision: number; limit: number;
+type CharacterStatusResponse = {
+  characters: CharacterRecord[]; selection_revision: number;
 };
-export function getCharacters(): Promise<CharacterRegistry> {
-  return request(`${BASE_URL}/api/characters`);
+
+export async function getNyx(): Promise<{ character: CharacterRecord | null; revision: number }> {
+  const response = await request<CharacterStatusResponse>(BASE_URL + "/api/characters");
+  return {
+    character: response.characters.find((character) => character.id === "nyx") ?? null,
+    revision: response.selection_revision,
+  };
 }
 export function pairDevice(code: string, name: string): Promise<{
   device_id: string; access_token: string;
@@ -609,20 +652,10 @@ export function revokeDevice(id: string): Promise<void> {
     method: "DELETE",
   }).then(() => undefined);
 }
-export function selectCharacter(id: string): Promise<{ current_id: string; selection_revision: number }> {
-  return request(`${BASE_URL}/api/characters/current`, {
-    method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ character_id: id }),
-  });
-}
-export function importCharacter(file: File): Promise<CharacterRecord> {
-  const body = new FormData(); body.append("file", file);
-  return request(`${BASE_URL}/api/characters`, { method: "POST", body });
-}
-export type CreateCharacterPayload = {
-  id: string; name: string;
+export type CharacterCardDetail = {
+  id: string;
+  name: string;
   inner_document: import("../types/api").InnerTopic[];
-};
-export type CharacterCardDetail = CreateCharacterPayload & {
   schema_version: number;
   long_term_desires: { type: string; name: string; description: string; strength: number; subtopics: string[] }[];
   assets: Record<string, string>;
@@ -632,18 +665,6 @@ export type CharacterCardDetail = CreateCharacterPayload & {
 export function getCharacterCard(id: string, signal: AbortSignal): Promise<CharacterCardDetail> {
   return request(`${BASE_URL}/api/characters/${encodeURIComponent(id)}/card`, { signal });
 }
-export function createCharacter(payload: CreateCharacterPayload, images: File[]): Promise<CharacterRecord> {
-  const body = new FormData();
-  body.append("payload", JSON.stringify(payload));
-  for (const image of images) body.append("images", image, image.name);
-  return request(`${BASE_URL}/api/characters/create`, { method: "POST", body });
-}
-export async function changeCharacter(id: string, operation: "unload" | "restore" | "retry-start"): Promise<void> {
-  await checkedFetch(`${BASE_URL}/api/characters/${encodeURIComponent(id)}${operation === "unload" ? "" : "/" + operation}`, {
-    method: operation === "unload" ? "DELETE" : "POST",
-  });
-}
-
 export function getConversationMemories(query = "", offset = 0): Promise<ConversationMemory[]> {
   const params = new URLSearchParams({ q: query, offset: String(offset), limit: "100" });
   return request<ConversationMemory[]>(`${BASE_URL}/api/memories/conversations?${params}`);

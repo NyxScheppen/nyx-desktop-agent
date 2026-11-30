@@ -142,7 +142,7 @@ class OneBotAdapter:
             self._app.host is not None
             and (
                 self._app.host.closing
-                or self._app.host.records[self._app.character_id]["status"] != "RUNNING"
+                or self._app.host.record["status"] != "RUNNING"
             )
         ):
             return

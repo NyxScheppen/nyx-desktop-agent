@@ -25,7 +25,7 @@ from nyx.bootstrap import (
     load_canon,
     load_prompt_files,
 )
-from nyx.character_cards import BUILTIN_CARD, load_card, read_package
+from nyx.character_cards import BUILTIN_CARD, load_card
 from nyx.config import Config
 from nyx.db import Database, connect, resolve_db_path
 from nyx.desire.facade import DesireFacade
@@ -43,6 +43,7 @@ from nyx.plugins import build_plugins, default_plugins, start_plugins
 from nyx.policy import policy
 from nyx.reading.facade import ReadingFacade
 from nyx.research.service import ResearchService
+from nyx.sandbox import Sandbox
 from nyx.tools.file_io import build_file_io_tool
 from nyx.tools.local_search import build_local_search_tool
 from nyx.tools.registry import ToolRegistry
@@ -113,7 +114,7 @@ class _App:
     def observation_enabled(self) -> bool:
         """Only a live native desktop enables observation, never QQ or web chat."""
         if self.host is not None:
-            return self.host.desktop_connected()
+            return self.host.desktop_observation_enabled()
         return (
             self.desktop_seen_at > 0.0
             and time.monotonic() - self.desktop_seen_at < _DESKTOP_LEASE_SECONDS
@@ -138,16 +139,9 @@ class _App:
         self.desktop_seen_at = time.monotonic()
 
     def can_initiate(self) -> bool:
-        """Admission uses the selected runtime; admitted work keeps its owner."""
+        """Standalone runtimes and the ready formal instance may initiate."""
         return self.host is None or (
-            (
-                self.host.current_id == self.character_id
-                or (
-                    self.config.onebot.enabled
-                    and self.config.onebot.character_id == self.character_id
-                )
-            )
-            and self.host.records[self.character_id]["status"] == "RUNNING"
+            not self.host.closing and self.host.record["status"] == "RUNNING"
         )
 
     async def apply_presence(self, sequence: int, payload: dict[str, Any]) -> None:
@@ -395,12 +389,14 @@ def build_tools(
     blocked: list[Path] | tuple[Path, ...] = (),
     ingest: Callable[[str, str], Awaitable[dict[str, Any]]] | None = None,
     store: ToolCallStore | None = None,
+    confined: bool = False,
 ) -> ToolRegistry:
-    """Register always-on local tools and opt-in web tools."""
+    """Register file access and the search capabilities available in this runtime."""
     tools = ToolRegistry(store)
-    tools.register(build_local_search_tool(blocked=blocked))
-    tools.register(build_file_io_tool(workspace, blocked=blocked))
-    if config.exploration.web_enabled:
+    if not confined:
+        tools.register(build_local_search_tool(blocked=blocked))
+    tools.register(build_file_io_tool(workspace, blocked=blocked, confined=confined))
+    if config.exploration.web_enabled and not confined:
         tools.register(build_web_search_tool())
         tools.register(build_web_fetch_tool(ingest=ingest))
     return tools
@@ -413,24 +409,28 @@ async def build_app_context(
     ask_files: tuple[str, ...],
     host: _Host | None = None,
     character: dict[str, Any] | None = None,
+    sandbox_dir: Path | None = None,
 ) -> _App:
     """Build stores and facades in dependency order, then seed local state."""
+    db_path = str(sandbox_dir / "nyx.db") if sandbox_dir else (
+        character["db_path"] if character else None
+    )
     db: Database = await connect(
-        character["db_path"] if character else None,
+        db_path,
         schema=f"character_{character['id']}" if character else "public",
     )
     try:
         llm = host.llm.fork() if host else LlmClient.from_config(config.llm)
         bus = EventBus(db)
-        embed = host.embed if host else build_embed(config.embedding.model)
+        embed = None if sandbox_dir else (
+            host.embed if host else build_embed(config.embedding.model)
+        )
         eval_store = EvalStore(db)
         prompt_dir = Path(
             os.environ.get("NYX_CANON_DIR", Path(__file__).parent / "prompts")
         )
         card = (
-            load_card(Path(character["card_path"]))
-            if character
-            else load_card(BUILTIN_CARD)
+            host.card if host else load_card(BUILTIN_CARD)
         )
         capabilities: dict[str, object] = {
             "db": db,
@@ -450,11 +450,13 @@ async def build_app_context(
                 build_tools,
                 config,
                 workspace=(
+                    sandbox_dir / "workspace" if sandbox_dir else
                     Path(character["workspace"]) if character else Path("workspace")
                 ),
+                confined=sandbox_dir is not None,
                 store=ToolCallStore(db),
                 blocked=(
-                    host.blocked_paths(character["id"]) if host and character else ()
+                    host.blocked_paths() if host else ()
                 ),
             ),
         }
@@ -486,9 +488,14 @@ async def build_app_context(
             "release_return": app.release_return_context,
         })
         llm.can_initiate = app.can_initiate
-        if config.onebot.enabled and config.onebot.character_id == app.character_id:
-            app.transport = OneBotAdapter(app)
-            await app.transport.outbox.initialize()
+        if config.onebot.enabled:
+            if config.onebot.character_id == app.character_id:
+                app.transport = OneBotAdapter(app)
+                await app.transport.outbox.initialize()
+            else:
+                logging.getLogger(__name__).warning(
+                    policy("onebot", "onebot.copy.legacy_character", str)
+                )
         await start_plugins(plugins, capabilities)
         return app
     except BaseException:
@@ -547,27 +554,33 @@ _HOST_MIGRATIONS: list[tuple[int, list[str]]] = [
 ]
 
 
+def _save_paths(record: dict[str, Any], *, include_workspace: bool) -> list[Path]:
+    paths = [Path(record["db_path"] + suffix) for suffix in ("", "-wal", "-shm")]
+    if include_workspace:
+        paths.extend((Path(record["card_path"]), Path(record["workspace"])))
+    return paths
+
+
 class _Host:
-    """Composition root for registered runtimes and shared desktop resources."""
+    """Own the formal Nyx, paired devices, desktop observation, and sandbox."""
 
     def __init__(self, config: Config, root: Path, db: Database) -> None:
         self.config, self.root, self.database = config, root.resolve(), db
-        self.records: dict[str, dict[str, Any]] = {}
-        self.apps: dict[str, _App] = {}
-        self.current_id = "nyx"
+        self.sandbox = Sandbox(config)
+        self.sandbox_visible = False
+        self.card = load_card(BUILTIN_CARD)
+        self.record: dict[str, Any] = {}
+        self.app: _App | None = None
         self.revision = 0
         self.llm = LlmClient.from_config(config.llm)
         self.embed = build_embed(config.embedding.model)
         self.lock = asyncio.Lock()
-        self.presence_locks: dict[str, asyncio.Lock] = {}
-        self.lifecycle: dict[str, asyncio.Task[None]] = {}
-        self.requests: dict[str, set[asyncio.Task[Any]]] = {}
-        self.background: set[asyncio.Task[None]] = set()
+        self.presence_lock = asyncio.Lock()
+        self.lifecycle: asyncio.Task[None] | None = None
+        self.requests: set[asyncio.Task[Any]] = set()
         self.closing = False
-        self.boundaries: dict[str, list[Path]] = {}
-        self.operations: dict[str, asyncio.Lock] = {}
-        self.stopping: dict[str, asyncio.Task[None]] = {}
-        self.presence_tasks: dict[str, asyncio.Task[bool]] = {}
+        self.legacy_paths: list[Path] = []
+        self.presence_task: asyncio.Task[bool] | None = None
         self.desktop_seen_at = 0.0
         self.desktop_generation = 0
 
@@ -578,24 +591,33 @@ class _Host:
             and time.monotonic() - self.desktop_seen_at < _DESKTOP_LEASE_SECONDS
         )
 
+    def desktop_observation_enabled(self) -> bool:
+        return self.desktop_connected() and not self.sandbox_visible
+
+    async def set_sandbox_visibility(self, visible: bool) -> None:
+        async with self.lock:
+            if self.sandbox_visible != visible:
+                self.sandbox_visible = visible
+                self.desktop_generation += 1
+
     def expire_desktop(self) -> None:
         if self.desktop_seen_at and not self.desktop_connected():
             self.desktop_seen_at = 0.0
             self.desktop_generation += 1
-            for app in self.apps.values():
-                app.clear_desktop_observation()
+            if self.app is not None:
+                self.app.clear_desktop_observation()
 
     def desktop_heartbeat(self) -> None:
         self.expire_desktop()
         if not self.desktop_connected():
             self.desktop_generation += 1
-            for app in self.apps.values():
-                app.clear_desktop_observation()
+            if self.app is not None:
+                self.app.clear_desktop_observation()
         self.desktop_seen_at = time.monotonic()
 
     @classmethod
     async def open(cls, config: Config, root: Path) -> _Host:
-        """Load registry, retain legacy Nyx paths and recover registered saves."""
+        """Open the existing host and restore only the built-in Nyx save."""
         db = await connect(
             str(root / "data/characters/host.db"),
             migrations=_HOST_MIGRATIONS,
@@ -604,22 +626,32 @@ class _Host:
         host: _Host | None = None
         try:
             host = cls(config, root, db)
-            async with db.lock:
+            identity = host.card.manifest.id
+            async with db.transaction() as conn:
                 rows = await (
-                    await db.conn.execute("SELECT record FROM characters")
+                    await conn.execute("SELECT id, record FROM characters")
                 ).fetchall()
                 selection = await (
-                    await db.conn.execute("SELECT * FROM selection WHERE id='self'")
+                    await conn.execute("SELECT revision FROM selection WHERE id='self'")
                 ).fetchone()
-            host.records = {
-                r["id"]: r for r in (json.loads(row["record"]) for row in rows)
-            }
-            if selection:
-                host.current_id, host.revision = (
-                    selection["character_id"],
-                    selection["revision"],
+                # Keep the existing version field so stale clients cannot write
+                # after the upgrade or a host restart.
+                host.revision = int(selection["revision"]) + 1 if selection else 0
+                await conn.execute(
+                    "INSERT INTO selection VALUES ('self', ?, ?) "
+                    "ON CONFLICT(id) DO UPDATE SET character_id=excluded.character_id, "
+                    "revision=excluded.revision",
+                    (identity, host.revision),
                 )
-            if "nyx" not in host.records:
+            for row in rows:
+                record = json.loads(row["record"])
+                if row["id"] == identity:
+                    host.record = record
+                else:
+                    host.legacy_paths.extend(
+                        _save_paths(record, include_workspace=True)
+                    )
+            if not host.record:
                 legacy = Path(resolve_db_path())
                 if not legacy.is_absolute():
                     legacy = root / (
@@ -627,39 +659,28 @@ class _Host:
                         if not os.environ.get("NYX_DB") and (root / "nyx.db").is_file()
                         else legacy
                     )
-                card = load_card(BUILTIN_CARD)
-                record = {
-                    "id": "nyx",
-                    "name": card.manifest.name,
-                    "status": "STARTING",
-                    "error": None,
-                    "card_path": str(BUILTIN_CARD.resolve()),
+                host.record = {
+                    "id": identity,
                     "db_path": str(legacy.resolve()),
                     "workspace": str((root / "workspace").resolve()),
                 }
-                await host.save_record(record)
-                async with db.transaction() as conn:
-                    await conn.execute(
-                        "INSERT OR IGNORE INTO selection VALUES ('self', 'nyx', 0)"
-                    )
-            for identity, record in list(host.records.items()):
-                if record["status"] == "STOPPING":
-                    record["status"] = "ARCHIVED"
-                    await host.save_record(record)
-                    await host.cancel_presence(identity)
-                elif record["status"] != "ARCHIVED":
-                    await host.start(identity, run=False)
+            # Old registry rows retain their archived state; Nyx can be recovered
+            # even if previous versions stopped or archived her runtime.
+            host.record.update(
+                name=host.card.manifest.name, card_path=str(BUILTIN_CARD.resolve()),
+            )
+            await host.start()
             return host
         except BaseException:
-            if host is not None:
-                for app in host.apps.values():
-                    if app.database is not None:
-                        await app.database.close()
+            if host is not None and host.app is not None:
+                database = host.app.database
+                if database is not None:
+                    await database.close()
             await db.close()
             raise
 
     async def save_record(self, record: dict[str, Any]) -> None:
-        """Commit lifecycle state before publishing it to admission readers."""
+        """Commit Nyx's lifecycle state before exposing it to callers."""
         snapshot = dict(record)
         async with self.database.transaction() as conn:
             await conn.execute(
@@ -667,7 +688,7 @@ class _Host:
                 "SET record=excluded.record",
                 (record["id"], json.dumps(snapshot)),
             )
-        self.records[record["id"]] = snapshot
+        self.record = snapshot
 
     @staticmethod
     def _credential_hash(value: str) -> str:
@@ -746,239 +767,128 @@ class _Host:
             )
         return cursor.rowcount == 1
 
-    def blocked_paths(self, identity: str) -> list[Path]:
-        """Protect internal saves; allow this role's card and workspace."""
-        roots = [
-            self.root / ("data/characters/host.db" + suffix)
-            for suffix in ("", "-wal", "-shm")
-        ]
-        for role, record in self.records.items():
-            roots.append(Path(record["db_path"]))
-            roots.extend(
-                Path(record["db_path"] + suffix) for suffix in ("-wal", "-shm")
-            )
-            if role != identity:
-                roots.extend((Path(record["card_path"]), Path(record["workspace"])))
-        # New IDs under the characters directory are blocked even before registration.
+    def blocked_paths(self) -> list[Path]:
+        """Keep formal saves, retired cards, and retired workspaces private."""
         characters_root = self.root / "data/characters"
-        if characters_root.is_dir():
-            for directory in characters_root.iterdir():
-                if directory.is_dir() and directory.name != identity:
-                    roots.append(directory)
-        boundaries = self.boundaries.setdefault(identity, [])
-        boundaries[:] = roots
-        return boundaries
+        return [
+            *(characters_root / ("host.db" + suffix)
+              for suffix in ("", "-wal", "-shm")),
+            *_save_paths(self.record, include_workspace=False),
+            *self.legacy_paths,
+            *(entry for entry in characters_root.glob("*")
+              if entry.is_dir() and entry.name != self.record["id"]),
+        ]
 
-    async def register(self, package: bytes) -> dict[str, Any]:
-        """Validate, reserve a slot atomically, then install a fixed snapshot."""
-        card = await asyncio.to_thread(read_package, package)
-        identity = card.manifest.id
-        async with self.lock:
-            if identity in self.records:
-                raise ValueError(
-                    policy("runtime", "app_context.copy.register_text", str)
-                )
-            if sum(r["status"] != "ARCHIVED" for r in self.records.values()) >= policy(
-                "character", "host.maximum_characters", int
-            ):
-                raise ValueError(
-                    policy("runtime", "app_context.copy.register_text_2", str)
-                )
-            base = self.root / "data/characters" / identity
-            record = {
-                "id": identity,
-                "name": card.manifest.name,
-                "status": "STARTING",
-                "error": None,
-                "card_path": str(base / "card"),
-                "db_path": str(base / "nyx.db"),
-                "workspace": str(base / "workspace"),
-            }
-            await self.save_record(record)
-            for role in self.apps:
-                self.blocked_paths(role)
-            try:
+    async def start(self) -> None:
+        """Construct the formal runtime before starting its supervised loops."""
+        record = dict(self.record)
+        identity = str(record["id"])
+        record.update(status="STARTING", error=None)
+        await self.save_record(record)
+        app: _App | None = None
+        try:
+            app = await build_app_context(
+                self.config, canon_files=(), ask_files=(), host=self, character=record,
+            )
+            from nyx.subscriptions import subscribe
 
-                def install() -> None:
-                    target = base / "card"
-                    target.mkdir(parents=True, exist_ok=False)
-                    for name, payload in card.files.items():
-                        path = target / name
-                        path.parent.mkdir(parents=True, exist_ok=True)
-                        path.write_bytes(payload)
-
-                worker = asyncio.get_running_loop().run_in_executor(None, install)
-                cancelled = False
-                while True:
-                    try:
-                        await asyncio.shield(worker)
-                        break
-                    except asyncio.CancelledError:
-                        cancelled = True
-                        if worker.cancelled():
-                            raise
-                if cancelled:
-                    record.update(
-                        status="FAILED",
-                        error=policy(
-                            "runtime", "app_context.copy.register_text_3", str
-                        ),
+            subscribe(app)
+            self.app = app
+            async with self.database.lock:
+                latest = await (
+                    await self.database.conn.execute(
+                        "SELECT sequence, payload FROM presence_current WHERE "
+                        "id='self'"
                     )
-                    await self.save_record(record)
-                    raise asyncio.CancelledError
-            except Exception as error:
-                record.update(status="FAILED", error=str(error))
-                await self.save_record(record)
-            # Previously constructed tools must learn the newly reserved boundary.
-            for role in self.apps:
-                self.blocked_paths(role)
-            return self.records[identity]
-
-    async def start(self, identity: str, *, run: bool = True) -> None:
-        """Construct exactly one runtime; failures retain their reserved slot."""
-        async with self.operations.setdefault(identity, asyncio.Lock()):
-            record = dict(self.records[identity])
-            if record["status"] in ("STOPPING", "ARCHIVED"):
-                raise ValueError(policy("runtime", "app_context.copy.start_text", str))
-            if identity in self.apps or (
-                identity in self.lifecycle and not self.lifecycle[identity].done()
-            ):
-                raise ValueError(
-                    policy("runtime", "app_context.copy.start_text_2", str)
-                )
-            record.update(status="STARTING", error=None)
-            await self.save_record(record)
-            app: _App | None = None
-            try:
-                app = await build_app_context(
-                    self.config,
-                    canon_files=(),
-                    ask_files=(),
-                    host=self,
-                    character=record,
-                )
-                from nyx.subscriptions import subscribe
-
-                subscribe(app)
-                self.apps[identity] = app
-                self.presence_locks[identity] = asyncio.Lock()
-                self.requests[identity] = set()
-                async with self.database.lock:
-                    latest = await (
-                        await self.database.conn.execute(
-                            "SELECT sequence, payload FROM presence_current WHERE "
+                ).fetchone()
+            if latest:
+                assert app.database is not None
+                async with app.database.lock:
+                    checkpoint = await (
+                        await app.database.conn.execute(
+                            "SELECT snapshot FROM presence_checkpoint WHERE "
                             "id='self'"
                         )
                     ).fetchone()
-                if latest:
-                    assert app.database is not None
-                    async with app.database.lock:
-                        checkpoint = await (
-                            await app.database.conn.execute(
-                                "SELECT snapshot FROM presence_checkpoint WHERE "
-                                "id='self'"
+                if record.get("reset_presence", False):
+                    baseline = record.get("presence_baseline")
+                    snapshot = {key: getattr(app, key) for key in _PRESENCE_FIELDS}
+                    if baseline:
+                        payload = baseline["payload"]
+                        sampled_at = payload["sampled_at"]
+                        snapshot.update(
+                            last_presence=payload["presence"],
+                            presence_initialized=True,
+                            presence_changed_at=sampled_at,
+                            presence_observed_at=sampled_at,
+                            presence_received_at=sampled_at,
+                            away_started_at=(
+                                max(0.0, sampled_at - payload["idle_seconds"])
+                                if payload["presence"] == "away"
+                                else None
+                            ),
+                        )
+                    async with app.database.transaction() as conn:
+                        await conn.execute("DELETE FROM presence_checkpoint")
+                        if baseline:
+                            # A baseline is not a new historical observation.
+                            # Never rewrite a returned event using its stable ID.
+                            await conn.execute(
+                                "INSERT INTO presence_checkpoint VALUES "
+                                "('self', ?, ?)",
+                                (baseline["sequence"], json.dumps(snapshot)),
+                            )
+                    record.pop("reset_presence", None)
+                    record.pop("presence_baseline", None)
+                    checkpoint = None
+                    if baseline:
+                        checkpoint = {"snapshot": json.dumps(snapshot)}
+                if checkpoint:
+                    for key, value in json.loads(checkpoint["snapshot"]).items():
+                        setattr(app, key, value)
+                    app.last_window_title = ""
+                    app.pending_return = app.claimed_return = None
+                else:
+                    async with self.database.lock:
+                        pending = await (
+                            await self.database.conn.execute(
+                                "SELECT 1 FROM presence_delivery WHERE "
+                                "character_id=? AND "
+                                "status='pending' LIMIT 1",
+                                (identity,),
                             )
                         ).fetchone()
-                    if record.get("reset_presence", False):
-                        baseline = record.get("presence_baseline")
-                        snapshot = {key: getattr(app, key) for key in _PRESENCE_FIELDS}
-                        if baseline:
-                            payload = baseline["payload"]
-                            sampled_at = payload["sampled_at"]
-                            snapshot.update(
-                                last_presence=payload["presence"],
-                                presence_initialized=True,
-                                presence_changed_at=sampled_at,
-                                presence_observed_at=sampled_at,
-                                presence_received_at=sampled_at,
-                                away_started_at=(
-                                    max(0.0, sampled_at - payload["idle_seconds"])
-                                    if payload["presence"] == "away"
-                                    else None
-                                ),
-                            )
-                        async with app.database.transaction() as conn:
-                            await conn.execute("DELETE FROM presence_checkpoint")
-                            if baseline:
-                                # A baseline is not a new historical observation.
-                                # Never rewrite a returned event using its stable ID.
-                                await conn.execute(
-                                    "INSERT INTO presence_checkpoint VALUES "
-                                    "('self', ?, ?)",
-                                    (baseline["sequence"], json.dumps(snapshot)),
-                                )
-                        record.pop("reset_presence", None)
-                        record.pop("presence_baseline", None)
-                        checkpoint = None
-                        if baseline:
-                            checkpoint = {"snapshot": json.dumps(snapshot)}
-                    if checkpoint:
-                        for key, value in json.loads(checkpoint["snapshot"]).items():
-                            setattr(app, key, value)
-                        app.last_window_title = ""
-                        app.pending_return = app.claimed_return = None
-                    else:
-                        async with self.database.lock:
-                            pending = await (
-                                await self.database.conn.execute(
-                                    "SELECT 1 FROM presence_delivery WHERE "
-                                    "character_id=? AND "
-                                    "status='pending' LIMIT 1",
-                                    (identity,),
-                                )
-                            ).fetchone()
-                        if pending is None:
-                            payload = json.loads(latest["payload"])
-                            payload["window_title"] = ""
-                            await app.apply_presence(latest["sequence"], payload)
-                    await self.save_record(record)
-                    await self.flush_presence(identity, force=True, starting=True)
-                record.update(status="RUNNING", error=None)
+                    if pending is None:
+                        payload = json.loads(latest["payload"])
+                        payload["window_title"] = ""
+                        await app.apply_presence(latest["sequence"], payload)
                 await self.save_record(record)
-                if run:
-                    self.activate(identity)
-            except BaseException as error:
-                self.apps.pop(identity, None)
-                if app is not None and app.database is not None:
-                    await app.database.close()
-                record.update(status="FAILED", error=str(error))
-                await self.save_record(record)
-                logging.getLogger(__name__).exception(
-                    policy("runtime", "app_context.copy.start_text_3", str), identity
-                )
-                if not isinstance(error, Exception):
-                    raise
+                await self.flush_presence(force=True, starting=True)
+            record.update(status="RUNNING", error=None)
+            await self.save_record(record)
+        except BaseException as error:
+            self.app = None
+            if app is not None and app.database is not None:
+                await app.database.close()
+            record.update(status="FAILED", error=str(error))
+            await self.save_record(record)
+            logging.getLogger(__name__).exception(
+                policy("runtime", "app_context.copy.start_text_3", str), identity
+            )
+            if not isinstance(error, Exception):
+                raise
 
-    def activate(self, identity: str) -> None:
-        """Start supervised loops with a lifetime independent of other roles."""
+    def activate(self) -> None:
         from nyx.runtime import run_character
 
-        if identity not in self.lifecycle or self.lifecycle[identity].done():
-            self.lifecycle[identity] = asyncio.create_task(
-                run_character(self, identity)
-            )
-
-    async def select(self, identity: str) -> int:
-        """Persist foreground selection; never reinitialize or stop a runtime."""
-        async with self.lock:
-            if identity not in self.records:
-                raise KeyError(identity)
-            if self.records[identity]["status"] != "RUNNING":
-                raise ValueError(policy("runtime", "app_context.copy.select_text", str))
-            revision = self.revision + 1
-            async with self.database.transaction() as conn:
-                await conn.execute(
-                    "UPDATE selection SET character_id=?, revision=? WHERE id='self'",
-                    (identity, revision),
-                )
-            for app in self.apps.values():
-                app.last_window_title = app.last_screen_summary = ""
-            self.current_id, self.revision = identity, revision
-            return revision
+        if self.app is not None and self.lifecycle is None:
+            self.lifecycle = asyncio.create_task(run_character(self, self.app))
 
     async def observe(self, payload: dict[str, Any], *, desktop: bool = False) -> int:
-        """Persist one ordered sample and a separate recipient record for each role."""
+        """Persist one ordered sample and its delivery to Nyx."""
         async with self.lock:
+            if desktop and self.sandbox_visible:
+                return 0
             payload = dict(payload)
             payload.setdefault("window_title", "")
             payload.setdefault("sampled_at", time.time())
@@ -1027,32 +937,30 @@ class _Host:
                         "payload=excluded.payload, received_at=excluded.received_at",
                         (sequence, json.dumps(public), received_at),
                     )
-                for identity, record in self.records.items():
-                    if record["status"] in ("STARTING", "RUNNING", "FAILED"):
-                        await conn.execute(
-                            "INSERT INTO presence_delivery(sequence, character_id) "
-                            "VALUES (?, "
-                            "?)",
-                            (sequence, identity),
-                        )
+                if self.record["status"] in ("STARTING", "RUNNING", "FAILED"):
+                    await conn.execute(
+                        "INSERT INTO presence_delivery(sequence, character_id) "
+                        "VALUES (?, ?)",
+                        (sequence, self.record["id"]),
+                    )
             if desktop:
                 self.desktop_heartbeat()
             return sequence
 
     async def flush_presence(
         self,
-        identity: str,
         *,
         force: bool = False,
         starting: bool = False,
     ) -> bool:
-        """Only the failed recipient retries, FIFO, with durable per-role backoff."""
-        app = self.apps.get(identity)
+        """Deliver observations FIFO with durable backoff."""
+        app = self.app
+        identity = self.record["id"]
         allowed = ("RUNNING", "STARTING") if starting else ("RUNNING",)
-        if app is None or self.records[identity]["status"] not in allowed:
+        if app is None or self.record["status"] not in allowed:
             return False
-        async with self.presence_locks[identity]:
-            if self.records[identity]["status"] not in allowed:
+        async with self.presence_lock:
+            if self.record["status"] not in allowed:
                 return False
             while True:
                 async with self.database.lock:
@@ -1072,9 +980,8 @@ class _Host:
                     return False
                 payload = json.loads(row["payload"])
                 if (
-                    payload.get("character_id") != self.current_id
+                    payload.get("character_id") != identity
                     or payload.get("selection_revision") != self.revision
-                    or identity != self.current_id
                 ):
                     payload["window_title"] = ""
                 try:
@@ -1124,7 +1031,7 @@ class _Host:
                     )
                     return False
 
-    async def online_before_chat(self, identity: str, sample_id: str) -> None:
+    async def online_before_chat(self, sample_id: str) -> None:
         if not self.desktop_connected():
             return
         await self.observe(
@@ -1135,170 +1042,48 @@ class _Host:
                 "sampled_at": time.time(),
             }
         )
-        if not await self.flush_presence(identity, force=True):
+        if not await self.flush_presence(force=True):
             raise RuntimeError(
                 policy("runtime", "app_context.copy.online_before_chat_text", str)
             )
 
-    async def cancel_presence(self, identity: str) -> None:
-        async with self.database.transaction() as conn:
-            await conn.execute(
-                "UPDATE presence_delivery SET status='cancelled' WHERE "
-                "character_id=? AND status='pending'",
-                (identity,),
+    async def close(self) -> None:
+        """Stop every writer before closing the formal save."""
+        self.closing = True
+        try:
+            await self.sandbox.close()
+        except OSError:
+            logging.getLogger(__name__).warning(
+                policy("eval", "sandbox.copy.cleanup_failed", str)
             )
-
-    async def unload(self, identity: str) -> None:
-        """Retain slot and database until every admitted writer has finished."""
-        async with self.operations.setdefault(identity, asyncio.Lock()):
-            await self._unload(identity)
-
-    async def _unload(self, identity: str) -> None:
-        async with self.lock:
-            if identity == self.current_id and not self.closing:
-                raise ValueError(
-                    policy("runtime", "app_context.copy.unload_text_2", str)
-                )
-            record = dict(self.records[identity])
-            if record["status"] == "ARCHIVED":
-                return
-            if not self.closing:
-                record.update(status="STOPPING", error=None)
-                await self.save_record(record)
-        app = self.apps.get(identity)
+        if self.presence_task is not None:
+            self.presence_task.cancel()
+            await asyncio.gather(self.presence_task, return_exceptions=True)
+        app = self.app
         if app is not None:
             from nyx.runtime import stop_character
 
-            if not await stop_character(self, identity):
-                record["error"] = policy("runtime", "app_context.copy.unload_text", str)
-                await self.save_record(record)
-                return
-            presence_lock = self.presence_locks[identity]
-            try:
-                await asyncio.wait_for(
-                    presence_lock.acquire(),
-                    timeout=policy(
-                        "runtime", "app_context.parameters.unload_timeout", int
-                    ),
-                )
-            except asyncio.TimeoutError:
-                record["error"] = policy(
-                    "runtime", "app_context.copy.unload_text_3", str
-                )
-                await self.save_record(record)
-                return
-            try:
-                await app.bus.stop()
-                try:
-                    await asyncio.wait_for(
-                        app.memory.finalize_conversation_segment(),
-                        timeout=policy(
-                            "runtime", "app_context.parameters.unload_timeout_2", int
-                        ),
-                    )
-                except Exception:
-                    logging.getLogger(__name__).exception(
-                        policy("runtime", "app_context.copy.unload_text_4", str),
-                        identity,
-                    )
-                assert app.database is not None
-                await app.database.close()
-                self.apps.pop(identity)
-            finally:
-                presence_lock.release()
-        if not self.closing or record["status"] == "STOPPING":
-            await self.cancel_presence(identity)
-            record.update(status="ARCHIVED", error=None)
-            await self.save_record(record)
-
-    async def restore(
-        self, identity: str, *, run: bool = True, start: bool = True
-    ) -> None:
-        async with self.lock:
-            record = dict(self.records[identity])
-            if record["status"] != "ARCHIVED":
-                raise ValueError(
-                    policy("runtime", "app_context.copy.restore_text", str)
-                )
-            if sum(r["status"] != "ARCHIVED" for r in self.records.values()) >= policy(
-                "character", "host.maximum_characters", int
-            ):
-                raise ValueError(
-                    policy("runtime", "app_context.copy.register_text_2", str)
-                )
-            async with self.database.lock:
-                latest = await (
-                    await self.database.conn.execute(
-                        "SELECT sequence, payload FROM presence_current WHERE id='self'"
-                    )
-                ).fetchone()
-            baseline = None
-            if latest:
-                payload = json.loads(latest["payload"])
-                payload["window_title"] = ""
-                baseline = {"sequence": latest["sequence"], "payload": payload}
-            record.update(
-                status="STARTING",
-                error=None,
-                reset_presence=True,
-                presence_baseline=baseline,
-            )
-            await self.save_record(record)
-        if start:
-            await self.start(identity, run=run)
-
-    async def retry_start(self, identity: str) -> None:
-        """Serialize failed-instance cleanup and reserve exactly one new start."""
-        async with self.operations.setdefault(identity, asyncio.Lock()):
-            record = dict(self.records[identity])
-            if record["status"] != "FAILED":
-                raise ValueError(
-                    policy("runtime", "app_context.copy.retry_start_text", str)
-                )
-            app = self.apps.get(identity)
-            if app is not None:
-                from nyx.runtime import stop_character
-
-                if not await stop_character(self, identity):
-                    raise ValueError(
-                        policy("runtime", "app_context.copy.start_text_2", str)
-                    )
-                async with self.presence_locks[identity]:
-                    assert app.database is not None
-                    await app.database.close()
-                    self.apps.pop(identity)
-            record.update(status="STARTING", error=None)
-            await self.save_record(record)
-
-    async def close(self) -> None:
-        """Close host only after its role-local writers have stopped."""
-        self.closing = True
-        background: list[asyncio.Task[Any]] = [
-            *self.background,
-            *self.stopping.values(),
-            *self.presence_tasks.values(),
-        ]
-        for task in background:
-            task.cancel()
-        if background:
-            _, pending = await asyncio.wait(
-                background,
-                timeout=policy("runtime", "app_context.parameters.close_timeout", int),
-            )
-            if pending:
-                logging.getLogger(__name__).error(
-                    policy("runtime", "app_context.copy.close_text", str)
-                )
-            await asyncio.gather(*background, return_exceptions=True)
-        while self.apps:
-            await asyncio.gather(
-                *(self.unload(identity) for identity in list(self.apps))
-            )
-            if self.apps:
-                # Keep the event loop alive until every SQLite writer has settled.
+            while not await stop_character(self, app):
                 await asyncio.sleep(
                     policy(
                         "runtime", "app_context.parameters.close_value_factor", float
                     )
                 )
+            async with self.presence_lock:
+                await app.bus.stop()
+                try:
+                    await asyncio.wait_for(
+                        app.memory.finalize_conversation_segment(),
+                        timeout=policy(
+                            "runtime", "app_context.parameters.finalize_timeout", int
+                        ),
+                    )
+                except Exception:
+                    logging.getLogger(__name__).exception(
+                        policy("runtime", "app_context.copy.finalize_error", str),
+                        app.character_id,
+                    )
+                assert app.database is not None
+                await app.database.close()
+                self.app = None
         await self.database.close()

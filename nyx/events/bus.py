@@ -376,6 +376,25 @@ class EventBus:
             await self._stop_workers(cancel=True)
             self._running = False
 
+    async def wait_for_deliveries(self) -> None:
+        """Wait for events admitted by this bus, including delayed retries."""
+        await self._queue.join()
+
+    async def recent_in_order(
+        self, types: tuple[EventType, ...], limit: int,
+    ) -> list[Event]:
+        """Return committed events in admission order, including timestamp ties."""
+        placeholders = ", ".join("?" for _ in types)
+        async with self._db.lock:
+            cursor = await self._db.conn.execute(
+                f"SELECT id, timestamp, source, type, content, correlation_id "
+                f"FROM event_log WHERE type IN ({placeholders}) "
+                "ORDER BY event_seq DESC LIMIT ?",
+                (*types, limit),
+            )
+            rows = list(await cursor.fetchall())
+            return [_row_to_event(row) for row in reversed(rows)]
+
     async def quiesce(self) -> None:
         """Stop accepting new root events while allowing current work to finish."""
         self._accepting = False

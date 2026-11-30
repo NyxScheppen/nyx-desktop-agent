@@ -49,7 +49,7 @@ export default function Avatar({
   onActivate,
   onDoubleClick,
 }: AvatarProps) {
-  const name = useCharacterStore((s) => s.registry?.characters.find((r) => r.id === s.registry?.current_id)?.name ?? "Nyx");
+  const name = useCharacterStore((s) => s.character?.name ?? "Nyx");
   const emotion = useInnerLifeStore((s) => s.current?.emotion);
   const unreadProactive = useChatStore((s) => s.unreadProactive);
   const clearUnreadProactive = useChatStore((s) => s.clearUnreadProactive);

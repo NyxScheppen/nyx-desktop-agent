@@ -41,14 +41,7 @@
 .nyx-mobile__chat .message-list { flex: 1; min-height: 0; }
 .nyx-mobile .chat-input { flex-shrink: 0; flex-wrap: wrap; padding-bottom: max(.5rem, env(safe-area-inset-bottom)); }
 .nyx-mobile .chat-input__field { min-width: 10rem; }
-.nyx-mobile__chat .chat-input__mode { flex-basis: 100%; }
-.nyx-mobile__header:has(+ .nyx-mobile__body > .conversation-branches),
-.nyx-mobile__header:has(+ .nyx-mobile__body > .nyx-mobile__chat) {
-  grid-template-columns: minmax(5.5rem, 1fr) minmax(0, 3fr) minmax(5.5rem, 1fr);
-}
-.nyx-mobile > .nyx-mobile__body > .conversation-branches {
-  padding-bottom: max(.75rem, env(safe-area-inset-bottom));
-}
+.nyx-mobile__chat .chat-input__tools { flex-basis: 100%; }
 .nyx-mobile .settings-layout { display: flex; flex-direction: column; }
 .nyx-mobile .settings-card { min-width: 0; }
 .nyx-mobile__schedule { padding: .65rem 0; border-bottom: 1px solid var(--rule); }

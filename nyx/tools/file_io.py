@@ -114,10 +114,27 @@ def build_file_io_tool(
     write_root: Path = DEFAULT_WRITE_ROOT,
     *,
     blocked: list[Path] | tuple[Path, ...] = (),
+    confined: bool = False,
 ) -> Tool:
     async def handler(
         action: str, path: str, content: str | None = None
     ) -> dict[str, Any]:
+        if confined:
+            root = write_root.resolve()
+            candidate = Path(path)
+            if not candidate.anchor:
+                candidate = root / candidate
+            if (
+                not candidate.is_relative_to(root)
+                or ".." in candidate.parts
+                or any(
+                    ":" in part or Path(part).is_reserved()
+                    for part in candidate.parts[len(root.parts):]
+                )
+                or not candidate.resolve().is_relative_to(root)
+            ):
+                raise ValueError(policy("eval", "sandbox.copy.file_outside", str))
+            path = str(candidate)
         return await file_io(action, path, content, write_root, blocked=blocked)
 
     return Tool(

@@ -221,6 +221,16 @@ class ActivityStore:
             rows = await cursor.fetchall()
         return [_row_to_activity(r) for r in rows]
 
+    async def list_recent(self, limit: int) -> list[Activity]:
+        """Activities of all types and statuses, newest first."""
+        async with self._db.lock:
+            cursor = await self._db.conn.execute(
+                f"SELECT {_COLS} FROM activity "
+                "ORDER BY started_at DESC, id DESC LIMIT ?",
+                (limit,),
+            )
+            return [_row_to_activity(row) for row in await cursor.fetchall()]
+
     async def list_results(
         self,
         limit: int,

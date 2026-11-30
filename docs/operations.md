@@ -73,14 +73,11 @@ uv run --no-sync python scripts/smoke_release.py
 - 本机 HTTPS 使用根 `Caddyfile`。后端与 Caddy 进程需设置一致的认证环境和 `NYX_PUBLIC_ORIGIN=https://localhost:8443`，先构建 `frontend/dist`，再启动 `caddy run --config Caddyfile`。
 - 本机 Caddy 使用内部 CA；需要系统信任时由用户主动执行 `caddy trust`。公开域名应使用公开证书，并去掉本机配置中的 `tls internal`；生产使用 [Railway 操作](deployment.md)。
 
-## 角色卡
+## 尼克斯角色卡与旧存档
 
-1. 复制 `nyx/cards/nyx/` 为模板，修改 `card.yaml` 的稳定小写 `id`、名称、`inner_document` 初始主题及 `canon.md`（仅静态资料与能力边界）。完整字段直接参照模板和 `nyx/character_cards.py`。
-2. 不使用图片时设 `assets: {}` 并移除资产目录；不设置初始长期欲望时用 `long_term_desires: []`。
-3. 把文件直接放在 ZIP 根目录，命名为 `.nyxcard` 或 `.zip`，在设置的角色管理中导入。必需 `card.yaml` 和非空 `canon.md`，其余角色参考、提问方向与图片可选；压缩和解压量各限 50 MiB。
-4. 使用角色选择切换；卸载会保留存档，恢复沿用成长。当前不支持 SillyTavern 卡、原地更新卡或复制存档。
+内置角色卡位于 `nyx/cards/nyx/`。设置展示她的初始资料，成长记录在内在状态中查看。
 
-本地新角色在 `data/characters/<id>/`，宿主索引在 `data/characters/host.db`；默认 Nyx 沿用原数据库与工作区。不要手动覆盖运行中的角色文件。
+升级后宿主只启动尼克斯，沿用她的数据库、工作区和设备配对。其他角色的宿主记录和文件保留在原地。需要备份时，仍应一起保存宿主索引、数据库、卡片和工作区。
 
 ## 安卓手机端
 
@@ -96,10 +93,10 @@ Windows 本地 NapCat 的安装包和运行文件统一放在 `runtime/napcat/`�
 
 1. 安装并登录 NapCat/LLOneBot，启用 OneBot v11 正向 WebSocket 与消息数组格式；本机示例监听 `127.0.0.1:3001`，设置 `access_token`。
 2. 在本机 `.env` 中设置相同的 `ONEBOT_ACCESS_TOKEN`。
-3. 在 `config.yaml` 的 `onebot` 中启用连接，填写机器人 `self_id`、本人 `owner_id`、已注册的 `character_id` 与服务地址；不要提交私人配置或凭证。
+3. 在 `config.yaml` 的 `onebot` 中启用连接，填写机器人 `self_id`、本人 `owner_id` 与服务地址。旧配置使用其他 `character_id` 时改为 `nyx`，也可直接移除该字段以使用默认值。
 4. 重启 Nyx，从本人账号私聊机器人，核对回复和“💭 内心话”的展示。断开再恢复服务，检查未确认消息续发；验收仅在用户授权的真实外发范围内进行。
 
-只接指定本人私聊；QQ 与桌面当前角色选择独立。QQ 不可用时出向保留待续发，极端崩溃窗口仍可能重复一次。不要建立竞争的第二条生产会话。
+只接指定本人的私聊，和桌面共用正式尼克斯。QQ 不可用时出向保留待续发，极端崩溃窗口仍可能重复一次。不要建立竞争的第二条生产会话。
 
 ## 本地 PostgreSQL
 

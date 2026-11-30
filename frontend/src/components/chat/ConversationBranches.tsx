@@ -1,36 +1,77 @@
-import { useEffect, useLayoutEffect, useRef, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import expressionPolicy from "../../../../nyx/settings/expression.json";
 import { captureScope, isScopeCurrent } from "../../api/characterScope";
 import {
   forkConversation, getConversationBranches, getConversationTurns, sendConversationBranch,
   type ConversationBranch, type ConversationTurn,
 } from "../../api/client";
+import { useChatStore, type ChatMessage } from "../../stores/chatStore";
+import type { ReplyAnnotation } from "../../types/api";
+import ChatInput from "./ChatInput";
+import MessageList from "./MessageList";
 import "./conversationBranches.css";
 
 const copy = expressionPolicy.conversation_branches.copy;
+const nameLimit = expressionPolicy.conversation_branches.name_max_length;
+const messageLimit = expressionPolicy.limits.ChatPayload_message_max_length;
 
-export default function ConversationBranches() {
+type BranchAction = { turn: string; edit: boolean };
+
+function branchMessages(turns: ConversationTurn[]): ChatMessage[] {
+  return turns.flatMap((turn) => {
+    const common = { correlation_id: turn.id, timestamp: turn.timestamp, preloaded: true };
+    const inputs: ChatMessage[] = turn.inputs.map((input) => ({
+      ...common, id: turn.id + "/" + input.id, role: "user", kind: "message", content: input.text,
+      annotation: turn.annotation ?? undefined,
+    }));
+    return [...inputs, {
+      ...common, id: turn.id, role: "nyx", kind: turn.reply_kind === "speak" ? "speak" : "ask",
+      content: turn.reply, replyToIds: inputs.map((input) => input.id),
+    }];
+  });
+}
+
+export default function ConversationBranches({ messages, now, onOpenBook, mobile }: {
+  messages: ChatMessage[];
+  now: Date;
+  onOpenBook: (id: string) => void;
+  mobile?: boolean;
+}) {
   const [branches, setBranches] = useState<ConversationBranch[]>([]);
   const [selected, setSelected] = useState<string | null>(null);
   const [head, setHead] = useState<string | null>(null);
   const [turns, setTurns] = useState<ConversationTurn[]>([]);
   const [hasMore, setHasMore] = useState(false);
   const [draft, setDraft] = useState("");
+  const [annotation, setAnnotation] = useState<ReplyAnnotation | null>(null);
+  const [action, setAction] = useState<BranchAction | null>(null);
+  const [actionText, setActionText] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const running = useRef(false);
   const mounted = useRef(false);
   const retry = useRef<{ key: string; id: string } | null>(null);
-  const history = useRef<HTMLDivElement>(null);
-  const previousScroll = useRef<{ top: number; height: number } | null>(null);
+  const dialog = useRef<HTMLDialogElement>(null);
+  const editField = useRef<HTMLTextAreaElement>(null);
+  const nameField = useRef<HTMLInputElement>(null);
+  const sendingMain = useChatStore((store) => store.isSending);
+  const visible = useMemo(() => selected === null ? messages : branchMessages(turns), [selected, messages, turns]);
+  const replyTargets = useMemo(() => {
+    const users = new Set(visible.filter((item) => item.role === "user").map((item) => item.id));
+    const terminals = new Map<string, { id: string; inputs: string[] }>();
+    for (const item of visible) {
+      if (item.replyToIds?.some((id) => users.has(id))) {
+        terminals.set(item.correlation_id, { id: item.id, inputs: item.replyToIds });
+      }
+    }
+    return new Map([...terminals.values()].flatMap((reply) =>
+      reply.inputs.map((id) => [id, reply.id] as const)));
+  }, [visible]);
+  const cuts = new Set(replyTargets.values());
 
-  async function load(branch: string | null, current: () => boolean, before?: number) {
+  async function load(branch: string, current: () => boolean, before?: number) {
     const result = await getConversationTurns(branch, before);
     if (!current()) return;
-    const panel = history.current;
-    previousScroll.current = before === undefined || panel === null
-      ? null
-      : { top: panel.scrollTop, height: panel.scrollHeight };
     setTurns((visible) => before === undefined ? result.turns : [...result.turns, ...visible]);
     setSelected(branch);
     setHead(result.head_turn_id);
@@ -54,123 +95,160 @@ export default function ConversationBranches() {
     }
   }
 
-  function refresh(branch: string | null) {
+  function refresh() {
     void run(async (current) => {
       const available = await getConversationBranches();
       if (!current()) return;
       setBranches(available);
-      await load(branch, current);
+      if (selected) await load(selected, current);
     });
   }
 
   useEffect(() => {
     mounted.current = true;
-    refresh(null);
+    refresh();
     return () => { mounted.current = false; };
   }, []);
 
-  useLayoutEffect(() => {
-    const panel = history.current;
-    const previous = previousScroll.current;
-    if (panel === null) return;
-    panel.scrollTop = previous === null
-      ? panel.scrollHeight
-      : previous.top + panel.scrollHeight - previous.height;
-    previousScroll.current = null;
-  }, [turns]);
+  useEffect(() => {
+    if (!action) return;
+    dialog.current?.showModal();
+    (action.edit ? editField.current : nameField.current)?.focus();
+  }, [action]);
 
   function requestId(key: string) {
     if (retry.current?.key !== key) retry.current = { key, id: crypto.randomUUID() };
     return retry.current.id;
   }
 
-  function fork(turn: ConversationTurn) {
-    void run(async (current) => {
-      const identity = requestId(JSON.stringify([selected, turn.id]));
-      const branch = await forkConversation(identity, selected, turn.id);
-      if (!current()) return;
-      setBranches((available) => [branch, ...available.filter((item) => item.id !== branch.id)]);
-      await load(branch.id, current);
-      if (current()) {
-        retry.current = null;
-        setDraft("");
-      }
-    });
+  function openAction(turn: string, edit: boolean, text = "") {
+    setError("");
+    setActionText(text);
+    setAction({ turn, edit });
   }
 
-  function send(event: FormEvent<HTMLFormElement>) {
+  function closeAction() {
+    dialog.current?.close();
+    setAction(null);
+  }
+
+  async function addReply(branch: string, expectedHead: string, text: string,
+    current: () => boolean, note?: ReplyAnnotation) {
+    const identity = requestId(JSON.stringify([branch, expectedHead, text, note]));
+    const turn = await sendConversationBranch(branch, identity, expectedHead, text, note);
+    if (!current()) return;
+    setTurns((old) => [...old.filter((item) => item.id !== turn.id), turn]);
+    setHead(turn.id);
+    if (note) {
+      setAnnotation((value) => value?.reply_event_id === note.reply_event_id &&
+        value.quote === note.quote && value.comment.trim() === text ? null : value);
+    } else setDraft((value) => value.trim() === text ? "" : value);
+    retry.current = null;
+  }
+
+  function fork(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (selected === null || head === null || !draft.trim()) return;
+    const text = actionText.trim();
+    if (!action || !text || Array.from(text).length > (action.edit ? messageLimit : nameLimit)) return;
     void run(async (current) => {
-      const identity = requestId(JSON.stringify([selected, head, draft]));
-      const turn = await sendConversationBranch(selected, identity, head, draft);
+      const name = action.edit ? copy.edited : text;
+      const identity = requestId(JSON.stringify([selected, action.turn, name, action.edit]));
+      const branch = await forkConversation(identity, selected, action.turn, name, action.edit);
       if (!current()) return;
-      setTurns((visible) => [...visible.filter((item) => item.id !== turn.id), turn]);
-      setHead(turn.id);
-      setDraft("");
+      setBranches((old) => [branch, ...old.filter((item) => item.id !== branch.id)]);
+      await load(branch.id, current);
+      if (!current()) return;
+      closeAction();
+      setAnnotation(null);
+      setDraft(action.edit ? text : "");
       retry.current = null;
+      if (action.edit) await addReply(branch.id, branch.head_turn_id, text, current);
     });
   }
 
-  return (
-    <section className="conversation-branches" aria-label={copy.title} aria-busy={busy}>
-      <div className="conversation-branches__navigation">
-        <select
-          aria-label={copy.title}
-          value={selected ?? ""}
-          disabled={busy}
-          onChange={(event) => {
-            const branch = event.target.value || null;
-            void run(async (current) => {
-              await load(branch, current);
-              if (current()) setDraft("");
-            });
-          }}
-        >
-          <option value="">{copy.main}</option>
-          {branches.map((branch) => (
-            <option value={branch.id} key={branch.id}>
-              {copy.label} · {new Date(branch.created_at * 1000).toLocaleString()} · {branch.id.slice(0, 8)}
-            </option>
-          ))}
-        </select>
-        <button type="button" disabled={busy} onClick={() => refresh(selected)}>
-          {copy.refresh}
-        </button>
-      </div>
-      <p className="conversation-branches__help">{copy.help}</p>
-      <div className="conversation-branches__history" ref={history}>
-        {hasMore && turns[0] && (
-          <button type="button" disabled={busy}
-            onClick={() => { void run((current) => load(selected, current, turns[0].position)); }}>
-            {copy.earlier}
-          </button>
-        )}
-        {!busy && !error && turns.length === 0 && <p>{copy.empty_history}</p>}
-        {turns.map((turn) => (
-          <article key={turn.id} className="conversation-branches__turn">
-            <time dateTime={new Date(turn.timestamp * 1000).toISOString()}>
-              {new Date(turn.timestamp * 1000).toLocaleString()}
-            </time>
-            {turn.inputs.map((input) => (
-              <p key={input.id} className="message-bubble message-bubble--user">{input.text}</p>
-            ))}
-            <p className="message-bubble message-bubble--nyx">{turn.reply}</p>
-            <button type="button" disabled={busy} onClick={() => fork(turn)}>{copy.fork}</button>
-          </article>
-        ))}
-      </div>
-      {error && <p role="alert">{error}</p>}
-      {selected !== null && (
-        <form className="conversation-branches__composer" onSubmit={send}>
-          <textarea value={draft} disabled={busy} onChange={(event) => setDraft(event.target.value)}
-            aria-label={copy.placeholder} placeholder={copy.placeholder}
-            maxLength={expressionPolicy.limits.ChatPayload_message_max_length} />
-          <button type="submit" disabled={busy || !head || !draft.trim()}>
-            {busy ? copy.busy : copy.send}
-          </button>
-        </form>
+  function send(note?: ReplyAnnotation) {
+    const text = (note?.comment ?? draft).trim();
+    if (!selected || !head || !text) return;
+    void run((current) => addReply(selected, head, text, current, note && { ...note, comment: text }));
+  }
+
+  const timeline = <label className="chat-input__mode chat-input__branch">
+    <span>{copy.label}</span>
+    <select aria-label={copy.title} value={selected ?? ""} disabled={busy || sendingMain}
+      onChange={(event) => {
+        const branch = event.target.value;
+        void run(async (current) => {
+          if (branch) await load(branch, current);
+          else setSelected(null);
+          if (!current()) return;
+          setError("");
+          setAnnotation(null);
+          setDraft("");
+        });
+      }}>
+      <option value="">{copy.main}</option>
+      {branches.map((branch) => <option key={branch.id} value={branch.id}>
+        {branch.name ?? (copy.label + " · " + new Date(branch.created_at * 1000).toLocaleString() + " · " + branch.id.slice(0, 8))}
+      </option>)}
+    </select>
+  </label>;
+
+  return <>
+    <MessageList key={selected ?? "main"} messages={visible} now={now} branch={selected !== null}
+      onOpenBook={onOpenBook}
+      onAnnotate={selected === null ? undefined : (id, quote) => {
+        setAnnotation({ reply_event_id: id, quote, comment: "" });
+      }}
+      historyControl={selected !== null && hasMore && turns[0] && (
+        <button className="conversation-history-more" type="button" disabled={busy}
+          onClick={() => { void run((current) => load(selected, current, turns[0].position)); }}>{copy.earlier}</button>
       )}
-    </section>
-  );
+      actions={(message) => {
+        const edit = message.role === "user";
+        const target = edit ? replyTargets.get(message.id) : cuts.has(message.id) ? message.id : undefined;
+        if (!target) return null;
+        return <button type="button" className={`conversation-action${edit ? " conversation-action--user" : ""}`}
+          disabled={busy || sendingMain} aria-label={edit ? copy.edit : copy.fork} title={edit ? copy.edit : copy.fork}
+          onClick={() => openAction(target, edit, edit ? message.content : "")}>
+          {edit ? <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d="m16 4 4 4M3 21l4.5-1 13-13a2.8 2.8 0 0 0-4-4l-13 13L3 21Z" />
+          </svg> : <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M6 8v8m12-8c0 3.3-2.7 6-6 6H6" />
+            <circle cx="6" cy="5" r="2.25" /><circle cx="18" cy="5" r="2.25" /><circle cx="6" cy="19" r="2.25" />
+          </svg>}
+        </button>;
+      }}
+    />
+    {error && !action && <p className="conversation-error" role="alert">{error}{" "}
+      <button type="button" disabled={busy} onClick={refresh}>{copy.refresh}</button></p>}
+    <ChatInput showReplyHint={!mobile} timeline={timeline} branch={selected === null ? undefined : {
+      draft, update: setDraft, send, busy,
+      annotation,
+      updateAnnotation: (comment) => setAnnotation((value) => value && { ...value, comment }),
+      cancelAnnotation: () => setAnnotation(null),
+      sendAnnotation: () => { if (annotation) send(annotation); },
+    }} />
+    <dialog className="conversation-branch-dialog" ref={dialog} aria-labelledby="conversation-branch-title"
+      onCancel={(event) => {
+        event.preventDefault();
+        if (!busy) closeAction();
+      }}>
+      {action && <form onSubmit={fork}>
+        <h2 id="conversation-branch-title">{action.edit ? copy.edit_title : copy.name_title}</h2>
+        <p>{action.edit ? copy.edit_help : copy.help}</p>
+        {action.edit ? <textarea ref={editField} aria-label={copy.edit} value={actionText}
+          onChange={(event) => setActionText(event.target.value)} required /> :
+          <label>{copy.name_label}<input ref={nameField} type="text" value={actionText}
+            onChange={(event) => setActionText(event.target.value)} required /></label>}
+        {error && <p role="alert">{error}</p>}
+        <div>
+          <button type="button" disabled={busy} onClick={closeAction}>{copy.cancel}</button>
+          <button type="submit" disabled={busy || !actionText.trim() ||
+            Array.from(actionText.trim()).length > (action.edit ? messageLimit : nameLimit)}>
+            {busy ? copy.busy : action.edit ? copy.edit_send : copy.create}
+          </button>
+        </div>
+      </form>}
+    </dialog>
+  </>;
 }

@@ -1,6 +1,5 @@
 import { formatPolicyText } from "../../lib/policy";
 import frontendPolicy from "../../../../nyx/settings/frontend.json";
-import CharacterSelect from "../layout/CharacterSelect";
 import { captureScope, isScopeCurrent } from "../../api/characterScope";
 import { useCharacterStore } from "../../stores/characterStore";
 import { useEffect, useState, type FormEvent, type ReactNode } from "react";
@@ -23,7 +22,7 @@ type PetShellProps = {
 };
 
 function FloatingInput({ placeholder }: { placeholder: string }) {
-  const text = useCharacterStore((s) => s.drafts[s.registry?.current_id ?? "nyx"] ?? "");
+  const text = useCharacterStore((s) => s.draft);
   const setText = useCharacterStore((s) => s.setDraft);
   const isReplying = useChatStore((s) => s.isReplying);
   const sendMessage = useChatStore((s) => s.sendMessage);
@@ -35,7 +34,7 @@ function FloatingInput({ placeholder }: { placeholder: string }) {
     if (value === "") return;
     const scope = captureScope();
     void sendMessage(value).then((sent) => {
-      if (sent && isScopeCurrent(scope) && useCharacterStore.getState().drafts[scope?.id ?? "nyx"] === value) setText("");
+      if (sent && isScopeCurrent(scope) && useCharacterStore.getState().draft === value) setText("");
     });
   };
 
@@ -190,7 +189,7 @@ function InnerPanel({ onBack }: { onBack: () => void }) {
 }
 
 function CurrentName() {
-  return useCharacterStore((s) => s.registry?.characters.find((r) => r.id === s.registry?.current_id)?.name ?? "Nyx");
+  return useCharacterStore((s) => s.character?.name ?? "Nyx");
 }
 
 export default function PetShell({ night, onExpand, onOpenSettings }: PetShellProps) {
@@ -240,7 +239,7 @@ export default function PetShell({ night, onExpand, onOpenSettings }: PetShellPr
 
         {panel === "fan" && (
           <nav className="pet-fan-menu" aria-label={frontendPolicy.copy.PetShell.aria_label_8}>
-            <CharacterSelect />
+
             <button type="button" className="pet-fan-menu__item pet-fan-menu__item--chat" onClick={() => setPanel("chat")}>{frontendPolicy.copy.PetShell.aria_label_2}</button>
             <button type="button" className="pet-fan-menu__item pet-fan-menu__item--reading" onClick={() => setPanel("books")}>{frontendPolicy.copy.PetShell.button_2}</button>
             <button type="button" className="pet-fan-menu__item pet-fan-menu__item--inner" onClick={() => setPanel("inner")}>{frontendPolicy.copy.PetShell.button_3}</button>

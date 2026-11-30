@@ -19,7 +19,7 @@
 | `llm.json`、`vision.json` | 模型客户端、provider 地址与视觉默认值 |
 | `onebot.json` | OneBot 接入、出向队列与重连 |
 | `tools.json` | 搜索、抓取、文件与工具回执预算 |
-| `character.json` | 角色卡与宿主角色数量限制 |
+| `character.json` | 内置角色卡、初始化与展示 |
 | `api.json` | API 查询、验证与接入展示 |
 | `eval.json` | 评估与偏离检测 |
 | `frontend.json` | 通用界面、外观默认值、通知与客户端计时 |

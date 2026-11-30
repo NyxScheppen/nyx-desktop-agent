@@ -1,18 +1,17 @@
 import { useEffect, useState } from "react";
 import evalPolicy from "../../../../nyx/settings/eval.json";
-import frontendPolicy from "../../../../nyx/settings/frontend.json";
 import { getAcceptanceReport, type AcceptanceReport } from "../../api/client";
 import "./testResults.css";
 
 const copy = evalPolicy.e2e.copy;
-const title = frontendPolicy.frontend.RightDock.ENTRIES.find((entry) => entry.view === "test-results")?.label;
+const title = evalPolicy.sandbox.copy.tests;
 
 type Result =
   | { status: "loading" }
   | { status: "failed"; error: string }
   | { status: "loaded"; report: AcceptanceReport | null };
 
-export default function TestResults({ mobile }: { mobile: boolean }) {
+export default function TestResults() {
   const [result, setResult] = useState<Result>({ status: "loading" });
   const [revision, setRevision] = useState(0);
   useEffect(() => {
@@ -32,7 +31,7 @@ export default function TestResults({ mobile }: { mobile: boolean }) {
   return (
     <article className="test-results" aria-label={title} aria-busy={result.status === "loading"}>
       <header className="test-results__header">
-        {!mobile && <h1>{title}</h1>}
+        <h1>{title}</h1>
         <button type="button" disabled={result.status === "loading"} onClick={() => {
           setResult({ status: "loading" });
           setRevision((value) => value + 1);

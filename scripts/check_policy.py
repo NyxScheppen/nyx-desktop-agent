@@ -29,6 +29,7 @@ STRUCTURAL_NAMES = frozenset(
         "PLAN_NUDGE_ORIGIN",  # Persisted event source and correlation ID prefix.
         "_SOURCE_TOPIC_PREFIXES",
         "_SOURCE_CONTENT_CATEGORIES",
+        "_SANDBOX_CLOCK_MODULES",  # Runtime components that use business time.
     }
 )
 

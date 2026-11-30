@@ -31,13 +31,13 @@ function sameSnapshot(a: PresenceSnapshot | null, b: PresenceSnapshot): boolean 
     b.sampledAt >= a.sampledAt && (b.sampledAt - a.sampledAt) * 1000 < OBSERVE_INTERVAL_MS;
 }
 
-export function usePresence(connection: ConnectionState): void {
+export function usePresence(connection: ConnectionState, enabled = true): void {
   const lastWebInputAt = useRef(performance.now());
   const wake = useRef<() => void>(() => {});
   useEffect(() => { if (connection === "open") wake.current(); }, [connection]);
 
   useEffect(() => {
-    if (!isTauriRuntime()) return;
+    if (!enabled || !isTauriRuntime()) return;
     let disposed = false;
     let sending = false;
     const pending: PresenceSnapshot[] = [];
@@ -159,5 +159,5 @@ export function usePresence(connection: ConnectionState): void {
       document.removeEventListener("visibilitychange", onVisible);
       clearInterval(timer);
     };
-  }, []);
+  }, [enabled]);
 }

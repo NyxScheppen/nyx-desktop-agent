@@ -1,9 +1,6 @@
 import frontendPolicy from "../../../../nyx/settings/frontend.json";
 import { useSettingsStore } from "../../stores/settingsStore";
 import { useConnectionStore } from "../../stores/connectionStore";
-import CharacterCreator from "./CharacterCreator";
-import CharacterManager from "./CharacterManager";
-import CharacterSelect from "./CharacterSelect";
 import CharacterCardView from "./CharacterCardView";
 import { useCharacterStore } from "../../stores/characterStore";
 import InitiativeSettings from "./InitiativeSettings";
@@ -22,12 +19,10 @@ const FONT_OPTIONS = frontendPolicy.frontend.SettingsView.FONT_OPTIONS as [
 type SettingsViewProps = {
   deviceOnly?: boolean;
   onClose?: () => void;
-  onCreateCharacter?: () => void;
 };
 
-export default function SettingsView({ onClose, onCreateCharacter, deviceOnly = false }: SettingsViewProps) {
-  const [creating, setCreating] = useState(false);
-  const characterId = useCharacterStore((s) => s.registry?.current_id);
+export default function SettingsView({ onClose, deviceOnly = false }: SettingsViewProps) {
+  const characterId = useCharacterStore((s) => s.character?.id);
   const token = useConnectionStore((s) => s.token);
   const [devices, setDevices] = useState<DeviceRecord[]>([]);
   const [pairCode, setPairCode] = useState("");
@@ -77,7 +72,7 @@ export default function SettingsView({ onClose, onCreateCharacter, deviceOnly = 
       : device));
   }
 
-  const content = creating ? <CharacterCreator onBack={() => setCreating(false)} /> : (
+  const content = (
       <div className="settings-layout">
       <div className="settings-sidebar">
       <section className="settings-appearance" aria-label={frontendPolicy.copy.SettingsView.aria_label}>
@@ -125,7 +120,6 @@ export default function SettingsView({ onClose, onCreateCharacter, deviceOnly = 
         </div>
       </Panel>
       </section>
-      {deviceOnly ? <CharacterSelect /> : <CharacterManager onCreate={onCreateCharacter ?? (() => setCreating(true))} />}
       </div>
       <Panel title={frontendPolicy.copy.SettingsView.title_4} className="settings-card">
         {characterId ? <CharacterCardView key={characterId} id={characterId} /> : <p className="panel-item__meta">{frontendPolicy.copy.SettingsView.p_2}</p>}
@@ -134,7 +128,7 @@ export default function SettingsView({ onClose, onCreateCharacter, deviceOnly = 
   );
 
   return onClose ? (
-    <Modal title={creating ? frontendPolicy.copy.SettingsView.text_3 : frontendPolicy.copy.SettingsView.text_4} onClose={onClose}>{content}</Modal>
+    <Modal title={frontendPolicy.copy.SettingsView.text_4} onClose={onClose}>{content}</Modal>
   ) : (
     <section className="settings-page" aria-label={frontendPolicy.copy.SettingsView.text_4}>{content}</section>
   );

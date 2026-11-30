@@ -267,7 +267,7 @@ export default function ReaderView({ mobilePage, onMobilePage, onCloseBook, mobi
 } = {}) {
   const mobile = mobilePage !== undefined;
   const toolPage = mobile && mobilePage !== "reader" && mobilePage !== "companion" && mobilePage !== "contents";
-  const name = useCharacterStore((state) => state.registry?.characters.find((item) => item.id === state.registry?.current_id)?.name);
+  const name = useCharacterStore((state) => state.character?.name);
   const bookId = useReaderStore((state) => state.bookId);
   const books = useReaderStore((state) => state.books);
   const totalParagraphs = useReaderStore((state) => state.totalParagraphs);

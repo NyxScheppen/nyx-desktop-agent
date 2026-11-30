@@ -14,6 +14,7 @@
       "run_open_timeout": 5
     },
     "copy": {
+      "legacy_character": "OneBot 已暂停：请将 onebot.character_id 改为 nyx 后重启。",
       "call_text": "OneBot 尚未连接",
       "call_text_2": "OneBot API 拒绝请求",
       "send_after_login_text": "OneBot 登录身份不匹配",

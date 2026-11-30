@@ -1,17 +1,14 @@
+import { setSandboxVisibility } from "./api/client";
+import evalPolicy from "../../nyx/settings/eval.json";
 import frontendPolicy from "../../nyx/settings/frontend.json";
 import BehaviorPanel from "./components/panels/BehaviorPanel";
 import { useCharacterStore } from "./stores/characterStore";
 import { useConnectionStore } from "./stores/connectionStore";
 import { invalidateScope } from "./api/characterScope";
 import { pairDevice } from "./api/client";
-import CharacterSelect from "./components/layout/CharacterSelect";
-import CharacterCreator from "./components/layout/CharacterCreator";
-import { useEffect, useState, type CSSProperties } from "react";
+import { useEffect, useRef, useState, type CSSProperties } from "react";
 import { dispatchEvent, synchronizeAfterReplay } from "./api/dispatch";
-import ChatInput from "./components/chat/ChatInput";
 import ConversationBranches from "./components/chat/ConversationBranches";
-import MessageList from "./components/chat/MessageList";
-import expressionPolicy from "../../nyx/settings/expression.json";
 import PetShell from "./components/desktop/PetShell";
 import AnnounceLayer from "./components/AnnounceLayer";
 import InnerStatePanel from "./components/inner/InnerStatePanel";
@@ -19,9 +16,7 @@ import SettingsView from "./components/layout/SettingsView";
 import ActivityPanel from "./components/panels/ActivityPanel";
 import CreationPanel from "./components/panels/CreationPanel";
 import DesiresPanel from "./components/panels/DesiresPanel";
-import EvalPanel from "./components/panels/EvalPanel";
-import CompanionSimulation from "./components/panels/CompanionSimulation";
-import TestResults from "./components/panels/TestResults";
+import CompanionSimulation, { type ReviewTab } from "./components/panels/CompanionSimulation";
 import ExpressionHistoryPanel from "./components/panels/ExpressionHistoryPanel";
 import MemoryPanel from "./components/panels/MemoryPanel";
 import PersonalPlansPanel from "./components/panels/PersonalPlansPanel";
@@ -94,12 +89,10 @@ export default function App() {
 }
 
 function ConnectedApp({ mobile }: { mobile: boolean }) {
-  const registry = useCharacterStore((s) => s.registry);
+  const selected = useCharacterStore((s) => s.character);
   const generation = useCharacterStore((s) => s.generation);
-  const switching = useCharacterStore((s) => s.switching);
   const characterError = useCharacterStore((s) => s.error);
-  const selected = registry?.characters.find((role) => role.id === registry.current_id);
-  const ready = selected?.status === "RUNNING" && !switching;
+  const ready = selected?.status === "RUNNING";
   const status = useSSE(
     dispatchEvent, ready && selected ? { id: selected.id, generation } : null,
     synchronizeAfterReplay,
@@ -112,14 +105,38 @@ function ConnectedApp({ mobile }: { mobile: boolean }) {
     const timer = setInterval(() => void useCharacterStore.getState().refresh(), frontendPolicy.timers.character_refresh_ms);
     return () => clearInterval(timer);
   }, []);
-  usePresence(status);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [desktopMode, setDesktopMode] = useState<DesktopMode>(() =>
     isTauriRuntime() ? "pet" : "full",
   );
   const [view, setView] = useState<View>("chat");
+  const desktopSandbox = !mobile && isTauriRuntime() && desktopMode === "full" && view === "eval";
+  const [sandboxVisible, setSandboxVisible] = useState(false);
+  const [privacyError, setPrivacyError] = useState(false);
+  const [privacyRetry, setPrivacyRetry] = useState(0);
+  const privacyRequest = useRef<Promise<unknown>>(Promise.resolve());
+  usePresence(status, !desktopSandbox);
+
+  useEffect(() => {
+    if (!desktopSandbox) return;
+    let active = true;
+    setPrivacyError(false);
+    const protect = privacyRequest.current.then(() => setSandboxVisibility(true));
+    privacyRequest.current = protect.catch(() => undefined);
+    void protect.then(() => {
+      if (active) setSandboxVisible(true);
+    }, () => {
+      if (active) setPrivacyError(true);
+    });
+    return () => {
+      active = false;
+      setSandboxVisible(false);
+      privacyRequest.current = privacyRequest.current.then(
+        () => setSandboxVisibility(false),
+      ).catch(() => undefined);
+    };
+  }, [desktopSandbox, privacyRetry]);
   const [readerOpen, setReaderOpen] = useState(false);
-  const [branchesOpen, setBranchesOpen] = useState(false);
   const bookId = useReaderStore((s) => s.bookId);
   const messages = useChatStore((s) => s.messages);
   const fontScale = useSettingsStore((s) => s.fontScale);
@@ -162,7 +179,7 @@ function ConnectedApp({ mobile }: { mobile: boolean }) {
     setDesktopMode("full");
   };
 
-  function renderPanel(panel: View) {
+  function renderPanel(panel: View, reviewTab?: ReviewTab) {
     if (panel === "inner") return <InnerStatePanel />;
     if (panel === "desire") return <DesiresPanel />;
     if (panel === "activity") return <ActivityPanel />;
@@ -170,13 +187,18 @@ function ConnectedApp({ mobile }: { mobile: boolean }) {
     if (panel === "plans") return <PersonalPlansPanel key={generation} />;
     if (panel === "creation") return <CreationPanel />;
     if (panel === "memory") return <MemoryPanel />;
-    if (panel === "eval") return <EvalPanel />;
-    if (panel === "simulation") return <CompanionSimulation />;
-    if (panel === "test-results") return <TestResults mobile={mobile} />;
+    if (panel === "eval") {
+      if (desktopSandbox && !sandboxVisible) {
+        const copy = evalPolicy.sandbox.copy;
+        return privacyError ? <div role="alert">
+          {copy.unavailable} <button onClick={() => setPrivacyRetry((attempt) => attempt + 1)}>{copy.retry}</button>
+        </div> : <p role="status">{copy.loading}</p>;
+      }
+      return <CompanionSimulation mobile={mobile} initial={reviewTab} />;
+    }
     if (panel === "behavior") return <BehaviorPanel />;
     if (panel === "history") return <ExpressionHistoryPanel />;
-    if (panel === "settings") return <SettingsView deviceOnly={mobile} onCreateCharacter={mobile ? undefined : () => setView("character-create")} />;
-    if (panel === "character-create") return <CharacterCreator onBack={() => setView("settings")} />;
+    if (panel === "settings") return <SettingsView deviceOnly={mobile} />;
   }
 
   return (
@@ -197,7 +219,6 @@ function ConnectedApp({ mobile }: { mobile: boolean }) {
                 onSwitch={(nextView) => {
                   setView(nextView);
                   setReaderOpen(false);
-                  setBranchesOpen(false);
                 }}
                 onOpenSettings={() => {
                   setView("settings");
@@ -215,15 +236,6 @@ function ConnectedApp({ mobile }: { mobile: boolean }) {
                     <button
                       type="button"
                       className="reader-toggle"
-                      aria-expanded={branchesOpen}
-                      onClick={() => setBranchesOpen((open) => !open)}
-                    >
-                      {branchesOpen ? expressionPolicy.conversation_branches.copy.back_to_chat
-                        : expressionPolicy.conversation_branches.copy.title}
-                    </button>
-                    <button
-                      type="button"
-                      className="reader-toggle"
                       aria-expanded={readerOpen}
                       onClick={() => setReaderOpen((open) => !open)}
                     >
@@ -231,15 +243,10 @@ function ConnectedApp({ mobile }: { mobile: boolean }) {
                     </button>
                 </div>
                 <section className="conversation-column" aria-label={frontendPolicy.copy.App.aria_label_2}>
-                  {branchesOpen ? <ConversationBranches
-                    key={registry?.selection_revision}
-                  /> : <>
-                  <MessageList messages={messages} now={now} onOpenBook={(id) => {
+                  <ConversationBranches messages={messages} now={now} onOpenBook={(id) => {
                     setReaderOpen(true);
                     void useReaderStore.getState().openBook(id);
                   }} />
-                  <ChatInput />
-                  </>}
                 </section>
                 <section className="reader-drawer" aria-label={frontendPolicy.copy.App.aria_label_3}>
                   <div className="reader-drawer__body">
@@ -258,8 +265,7 @@ function ConnectedApp({ mobile }: { mobile: boolean }) {
       )}
 
       {!ready && <div role="status">
-        <CharacterSelect />
-        <p>{characterError ?? selected?.error ?? (switching ? frontendPolicy.copy.App.text_5 : frontendPolicy.copy.App.text_6)}</p>
+        <p>{characterError ?? selected?.error ?? (frontendPolicy.copy.App.text_6)}</p>
         <button onClick={() => setSettingsOpen(true)}>{frontendPolicy.copy.App.button_2}</button>
       </div>}
       {settingsOpen && <SettingsView deviceOnly={mobile} onClose={() => setSettingsOpen(false)} />}

@@ -7,6 +7,8 @@ import { useChatStore, type ChatMessage } from "../../stores/chatStore";
 type MessageBubbleProps = {
   onOpenBook?: (id: string) => void;
   message: ChatMessage;
+  readOnly?: boolean;
+  branch?: boolean;
   ready: boolean; // 串行逐字门控：等前置同 correlation_id 的 nyx 文本消息都打完才 true
   onTyped: (id: string) => void; // 逐字打完 → markTyped（供后续消息串行等待）
 };
@@ -16,7 +18,7 @@ type MessageBubbleProps = {
 // user 消息即时；think 弱化（灰色斜体小字）。
 // preloaded 历史消息直接全量显示不逐字；逐字打完回调 onTyped 标记，后续消息等 ready。
 // 不再挂情绪 sprite（视觉改造：尼克斯消息旁只显示信息）。
-export default function MessageBubble({ message, ready, onTyped, onOpenBook }: MessageBubbleProps) {
+export default function MessageBubble({ message, ready, onTyped, onOpenBook, readOnly, branch }: MessageBubbleProps) {
   const { role, kind, content } = message;
   const isNyxText =
     kind === "speak" ||
@@ -39,11 +41,9 @@ export default function MessageBubble({ message, ready, onTyped, onOpenBook }: M
   const selectQuestion = useChatStore((s) => s.selectQuestion);
   const pauseQuestion = useChatStore((s) => s.pauseQuestion);
   const resumeQuestion = useChatStore((s) => s.resumeQuestion);
-  const beginAnnotation = useChatStore((s) => s.beginAnnotation);
   const annotationStatus = useChatStore((s) => message.annotation
     ? s.annotationPersistence[JSON.stringify([message.annotation.reply_event_id, message.annotation.comment])]
     : undefined);
-  const contentRef = useRef<HTMLSpanElement>(null);
   const serverTimeOffset = useChatStore((s) => s.serverTimeOffset);
   const [now, setNow] = useState(() => Date.now() / 1000);
   const isWaitingInteraction = message.attempt_id !== undefined &&
@@ -93,21 +93,9 @@ export default function MessageBubble({ message, ready, onTyped, onOpenBook }: M
       }</span>}
       {kind === "reading_question" && <span className="message-bubble__badge">{frontendPolicy.copy.MessageBubble.span_2}</span>}
       <span
-        ref={contentRef}
         className="message-bubble__content"
-        title={kind === "speak" ? frontendPolicy.copy.MessageBubble.text : undefined}
-        onClick={kind === "speak" && !isWaitingInteraction && ready && (!typewrite || done) ? () => {
-          const selection = window.getSelection();
-          if (selection && !selection.isCollapsed) {
-            if (selection.rangeCount !== 1) return;
-            const range = selection.getRangeAt(0);
-            if (!contentRef.current?.contains(range.startContainer) ||
-                !contentRef.current.contains(range.endContainer)) return;
-            beginAnnotation(message.id, selection.toString());
-          } else {
-            beginAnnotation(message.id, content);
-          }
-        } : undefined}
+        data-speak-id={!readOnly && kind === "speak" && !isWaitingInteraction && ready &&
+          (!typewrite || done) ? message.id : undefined}
       >
         {text}
         {showCursor && <span className="cursor-blink" />}
@@ -115,7 +103,7 @@ export default function MessageBubble({ message, ready, onTyped, onOpenBook }: M
       {message.annotation && (
         <div className="message-bubble__annotation">
           <blockquote>{message.annotation.quote}</blockquote>
-          <small>{annotationStatus === "recorded" ? frontendPolicy.copy.MessageBubble.text_2 : frontendPolicy.copy.MessageBubble.text_3}</small>
+          {!branch && <small>{annotationStatus === "recorded" ? frontendPolicy.copy.MessageBubble.text_2 : frontendPolicy.copy.MessageBubble.text_3}</small>}
         </div>
       )}
       {kind === "reading_question" && message.selectedText && (

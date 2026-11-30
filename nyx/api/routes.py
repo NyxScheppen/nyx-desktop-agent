@@ -16,7 +16,7 @@ from typing import Annotated, Any, Literal, cast
 from urllib.parse import urlsplit
 from uuid import UUID
 
-from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
+from fastapi import FastAPI, File, HTTPException, Query, Request, UploadFile
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
@@ -29,7 +29,7 @@ from starlette.types import Receive, Scope, Send
 from nyx.activity.facade import WebTasksDisabledError
 from nyx.activity.observe import classify_presence
 from nyx.app_context import _App, _Host
-from nyx.character_cards import MAX_CARD_BYTES, build_package, load_card
+from nyx.character_cards import BUILTIN_CARD
 from nyx.enums import ActivityType, BoundaryResult, EventType, MemoryKind, MemoryType
 from nyx.eval.acceptance import REPORT_PATH, AcceptanceReport, read_report
 from nyx.events.bus import EventAdmissionError, ReplayComplete
@@ -38,6 +38,7 @@ from nyx.expression.branches import (
     Branches,
     BranchTurn,
     ConversationBranch,
+    InvalidBranchAnnotation,
 )
 from nyx.initiative import MAX_COOLDOWN, MIN_COOLDOWN
 from nyx.memory.facade import build_source_topic
@@ -50,6 +51,7 @@ from nyx.reading.facade import (
     NoteNotFoundError,
 )
 from nyx.reading.store import ProgressConflictError
+from nyx.sandbox import SandboxRestarted, SandboxUnavailable
 from nyx.tools.web_fetch import build_web_fetch_tool
 from nyx.types import (
     Activity,
@@ -64,7 +66,6 @@ from nyx.types import (
     EvalStats,
     Event,
     ExpressionHistory,
-    InnerTopic,
     InteractionAttempt,
     LlmMessage,
     MemoryFact,
@@ -179,6 +180,27 @@ class _ChatPayload(BaseModel):
         return value
 
 
+class _SandboxVisibilityPayload(BaseModel):
+    visible: bool = Field(strict=True)
+
+
+class _SandboxAdvancePayload(BaseModel):
+    request_id: UUID
+
+
+class _SandboxChatPayload(_SandboxAdvancePayload):
+    message: str = Field(
+        min_length=1,
+        max_length=policy("expression", "limits.ChatPayload_message_max_length", int),
+        strict=True,
+    )
+
+    @field_validator("message")
+    @classmethod
+    def reject_blank_message(cls, value: str) -> str:
+        return _ChatPayload.reject_blank_message(value)
+
+
 class _InitiativeSettingsPayload(BaseModel):
     cooldown_minutes: int = Field(strict=True, ge=MIN_COOLDOWN, le=MAX_COOLDOWN)
 
@@ -187,6 +209,16 @@ class _BranchForkPayload(BaseModel):
     request_id: UUID
     parent_id: UUID | None = None
     cut_turn_id: str = Field(min_length=1)
+    name: str | None = Field(
+        default=None, min_length=1,
+        max_length=policy("expression", "conversation_branches.name_max_length", int),
+    )
+    before_turn: bool = False
+
+    @field_validator("name", mode="before")
+    @classmethod
+    def trim_name(cls, value: object) -> object:
+        return value.strip() if isinstance(value, str) else value
 
 
 class _BranchReplyPayload(BaseModel):
@@ -197,6 +229,7 @@ class _BranchReplyPayload(BaseModel):
         max_length=policy("expression", "limits.ChatPayload_message_max_length", int),
         strict=True,
     )
+    annotation: _AnnotationPayload | None = None
 
     @field_validator("message")
     @classmethod
@@ -426,6 +459,7 @@ def build_app(
                 str(payload.request_id),
                 str(payload.parent_id) if payload.parent_id else None,
                 payload.cut_turn_id,
+                payload.name, payload.before_turn,
             )
         except KeyError as error:
             raise HTTPException(
@@ -444,7 +478,16 @@ def build_app(
             return await conversation_branches().reply(
                 str(branch_id), str(payload.request_id),
                 payload.expected_head, payload.message,
+                cast(ReplyAnnotation, payload.annotation.model_dump())
+                if payload.annotation is not None else None,
             )
+        except InvalidBranchAnnotation as error:
+            raise HTTPException(
+                422,
+                policy(
+                    "expression", "conversation_branches.copy.invalid_annotation", str,
+                ),
+            ) from error
         except KeyError as error:
             raise HTTPException(
                 404, policy("expression", "conversation_branches.copy.missing", str)
@@ -573,7 +616,7 @@ def build_app(
         event = root_event(EventType.USER_MESSAGE, content)
         try:
             if app.host is not None:
-                await app.host.online_before_chat(app.character_id, f"chat:{event.id}")
+                await app.host.online_before_chat(f"chat:{event.id}")
             await app.bus.publish(event)
         except (EventAdmissionError, RuntimeError) as error:
             raise HTTPException(status_code=503, detail=str(error)) from error
@@ -1425,7 +1468,7 @@ def install_local_guard(fast: FastAPI, host: _Host | None = None) -> None:
                     "content-type", "x-nyx-selection-revision",
                     "authorization", "last-event-id", "x-nyx-client",
                 }
-                or method not in {"GET", "POST", "PUT", "DELETE"}
+                or method not in {"GET", "POST", "PUT", "PATCH", "DELETE"}
             ):
                 return reject(403, "origin_forbidden")
             response: Response | None = Response(
@@ -1436,7 +1479,7 @@ def install_local_guard(fast: FastAPI, host: _Host | None = None) -> None:
                             (
                                 route.methods
                                 if isinstance(route, APIRoute)
-                                else {"GET", "POST", "PUT", "DELETE"}
+                                else {"GET", "POST", "PUT", "PATCH", "DELETE"}
                             )
                             | {"OPTIONS"}
                         )
@@ -1475,7 +1518,7 @@ def install_local_guard(fast: FastAPI, host: _Host | None = None) -> None:
                 response = None
             if (
                 response is None
-                and request.method in ("POST", "PUT", "DELETE")
+                and request.method in ("POST", "PUT", "PATCH", "DELETE")
                 and isinstance(route, APIRoute)
             ):
                 content_type = request.headers.get("content-type", "")
@@ -1498,10 +1541,6 @@ def install_local_guard(fast: FastAPI, host: _Host | None = None) -> None:
             vary = response.headers.get("Vary")
             response.headers["Vary"] = f"{vary}, Origin" if vary else "Origin"
         return response
-
-
-class _SelectionPayload(BaseModel):
-    character_id: str = Field(min_length=1, strict=True)
 
 
 class _PairingPayload(BaseModel):
@@ -1530,13 +1569,6 @@ class _PairPayload(_PairingPayload):
     )
 
 
-class _CreateCharacterPayload(BaseModel):
-    schema_version: int = 2
-    id: str
-    name: str
-    inner_document: list[InnerTopic]
-
-
 class _HostObservePayload(_ObservePayload):
     sample_id: str = Field(
         min_length=1,
@@ -1548,10 +1580,74 @@ class _HostObservePayload(_ObservePayload):
 
 
 def build_host_app(host: _Host, *, launch_nonce: str | None) -> FastAPI:
-    """Route each request to a fixed runtime, including legacy Nyx aliases."""
+    """Serve the formal instance through both established Nyx API paths."""
     fast = FastAPI(title="Nyx Agent")
     fast.add_exception_handler(RequestValidationError, _validation_error)
-    bound: dict[str, tuple[_App, FastAPI]] = {}
+    bound: FastAPI | None = None
+
+    async def sandbox_command(
+        session: UUID, operation: str, **data: object,
+    ) -> dict[str, Any]:
+        try:
+            return await host.sandbox.command(str(session), operation, **data)
+        except SandboxRestarted as error:
+            raise HTTPException(
+                404, policy("eval", "sandbox.copy.restarted", str),
+            ) from error
+        except SandboxUnavailable as error:
+            raise HTTPException(
+                503, policy("eval", "sandbox.copy.unavailable", str),
+            ) from error
+
+    @fast.put("/api/sandbox/visibility")
+    async def sandbox_visibility(
+        payload: _SandboxVisibilityPayload, request: Request,
+    ) -> dict[str, bool]:
+        _require_desktop(request)
+        await host.set_sandbox_visibility(payload.visible)
+        return {"visible": payload.visible}
+
+    @fast.post("/api/sandbox")
+    async def start_sandbox(response: Response) -> dict[str, Any]:
+        response.headers["Cache-Control"] = "no-store"
+        try:
+            return await host.sandbox.start()
+        except (SandboxRestarted, SandboxUnavailable) as error:
+            raise HTTPException(
+                503, policy("eval", "sandbox.copy.unavailable", str),
+            ) from error
+
+    @fast.get("/api/sandbox/{session}")
+    async def sandbox_snapshot(session: UUID, response: Response) -> dict[str, Any]:
+        response.headers["Cache-Control"] = "no-store"
+        return await sandbox_command(session, "snapshot")
+
+    @fast.post("/api/sandbox/{session}/tick")
+    async def sandbox_advance(
+        session: UUID, payload: _SandboxAdvancePayload,
+    ) -> dict[str, Any]:
+        return await sandbox_command(
+            session, "tick", request_id=str(payload.request_id),
+        )
+
+    @fast.post("/api/sandbox/{session}/chat")
+    async def sandbox_chat(
+        session: UUID, payload: _SandboxChatPayload,
+    ) -> dict[str, Any]:
+        return await sandbox_command(
+            session, "chat", request_id=str(payload.request_id),
+            message=payload.message,
+        )
+
+    @fast.get("/api/sandbox/{session}/eval/{record_id}/prompt", response_model=None)
+    async def sandbox_prompt(
+        session: UUID, record_id: str, response: Response,
+    ) -> list[LlmMessage] | None:
+        response.headers["Cache-Control"] = "no-store"
+        result = await sandbox_command(session, "prompt", record_id=record_id)
+        if not result["found"]:
+            raise HTTPException(404, policy("eval", "sandbox.copy.restarted", str))
+        return cast(list[LlmMessage] | None, result["prompt"])
 
     @fast.get("/api/e2e-report")
     async def e2e_report() -> AcceptanceReport | None:
@@ -1609,167 +1705,53 @@ def build_host_app(host: _Host, *, launch_nonce: str | None) -> FastAPI:
 
     @fast.get("/api/characters")
     async def characters() -> dict[str, Any]:
+        record = host.record
+        identity = record["id"]
         async with host.database.lock:
-            errors = await (
+            sync_error = await (
                 await host.database.conn.execute(
-                    "SELECT character_id, error FROM presence_delivery WHERE "
-                    "status='pending' AND attempts>=5 ORDER BY sequence"
+                    "SELECT error FROM presence_delivery WHERE character_id=? "
+                    "AND status='pending' AND attempts>=? "
+                    "ORDER BY sequence DESC LIMIT 1",
+                    (identity, policy("events", "bus._DELIVERY_MAX_ATTEMPTS", int)),
                 )
-            ).fetchall()
-        sync_errors = {row["character_id"]: row["error"] for row in errors}
-        result: list[dict[str, Any]] = []
-        for record in host.records.values():
-            assets: dict[str, str] = {}
-            try:
-                assets = load_card(Path(record["card_path"])).manifest.assets
-            except (ValueError, OSError):
-                pass  # Failed installations still need a manageable registry entry.
-            result.append(
+            ).fetchone()
+        manifest = host.card.manifest
+        return {
+            "characters": [
                 {key: record[key] for key in ("id", "name", "status", "error")}
                 | {
                     "assets": {
-                        key: f"/api/characters/{record['id']}/assets/{key}"
-                        for key in assets
+                        key: f"/api/characters/{identity}/assets/{key}"
+                        for key in manifest.assets
                     },
-                    "sync_error": sync_errors.get(record["id"]),
+                    "sync_error": sync_error["error"] if sync_error else None,
                 }
-            )
-        return {
-            "characters": result,
-            "current_id": host.current_id,
+            ],
+            "current_id": identity,
             "selection_revision": host.revision,
-            "limit": policy("character", "host.maximum_characters", int),
+            "limit": 1,
         }
 
-    @fast.put("/api/characters/current")
-    async def select(payload: _SelectionPayload) -> dict[str, Any]:
-        try:
-            revision = await host.select(payload.character_id)
-        except KeyError as error:
-            raise HTTPException(
-                404, policy("api", "routes.copy.known_text", str)
-            ) from error
-        except ValueError as error:
-            raise HTTPException(503, str(error)) from error
-        return {"current_id": host.current_id, "selection_revision": revision}
-
-    def spawn_start(identity: str) -> None:
-        task = asyncio.create_task(host.start(identity))
-        host.background.add(task)
-        task.add_done_callback(host.background.discard)
-
-    @fast.post("/api/characters", status_code=202)
-    async def register(file: UploadFile = File(...)) -> dict[str, Any]:
-        if not file.filename or Path(file.filename).suffix.lower() not in (
-            ".nyxcard",
-            ".zip",
-        ):
-            raise HTTPException(422, policy("api", "routes.copy.register_text", str))
-        try:
-            record = await host.register(await file.read(MAX_CARD_BYTES + 1))
-        except ValueError as error:
-            raise HTTPException(
-                409
-                if policy("api", "routes.copy.register_text_2", str) in str(error)
-                or policy("api", "routes.copy.register_text_3", str) in str(error)
-                else 422,
-                str(error),
-            ) from error
-        if record["status"] == "STARTING":
-            spawn_start(record["id"])
-        return {key: record[key] for key in ("id", "name", "status", "error")}
-
-    @fast.post("/api/characters/create", status_code=202)
-    async def create_character(
-        payload: str = Form(...),
-        images: list[UploadFile] = File(default=[]),
-    ) -> dict[str, Any]:
-        try:
-            values = _CreateCharacterPayload.model_validate_json(payload)
-            image_files: dict[str, bytes] = {}
-            image_paths: dict[str, str] = {}
-            allowed = {
-                "avatar",
-                "neutral",
-                "happy",
-                "sad",
-                "angry",
-                "worried",
-                "shy",
-                "sleepy",
-                "thinking",
-            }
-            for image in images:
-                if not image.filename:
-                    raise ValueError(
-                        policy("api", "routes.copy.create_character_text", str)
-                    )
-                key, dot, suffix = image.filename.rpartition(".")
-                if not dot or key not in allowed or not suffix:
-                    raise ValueError(
-                        policy("api", "routes.copy.create_character_text_2", str)
-                    )
-                image_files[f"{key}.{suffix}"] = await image.read(MAX_CARD_BYTES + 1)
-                image_paths[key] = f"assets/{key}.{suffix}"
-            manifest = values.model_dump()
-            manifest["assets"] = image_paths
-            package = await asyncio.to_thread(
-                build_package,
-                manifest,
-                (policy("api", "routes.parameters.create_character_package_text", str)),
-                image_files,
-            )
-            record = await host.register(package)
-        except (ValueError, ValidationError) as error:
-            raise HTTPException(422, str(error)) from error
-        if record["status"] == "STARTING":
-            spawn_start(record["id"])
-        return {key: record[key] for key in ("id", "name", "status", "error")}
+    @fast.put("/api/characters/current", status_code=410)
+    @fast.post("/api/characters", status_code=410)
+    @fast.post("/api/characters/create", status_code=410)
+    @fast.delete("/api/characters/{identity}", status_code=410)
+    @fast.post("/api/characters/{identity}/restore", status_code=410)
+    @fast.post("/api/characters/{identity}/retry-start", status_code=410)
+    async def retired_character_management() -> None:
+        raise HTTPException(
+            410, policy("api", "routes.copy.character_management_removed", str)
+        )
 
     def known(identity: str) -> None:
-        if identity not in host.records:
+        if identity != host.record["id"]:
             raise HTTPException(404, policy("api", "routes.copy.known_text", str))
-
-    @fast.delete("/api/characters/{identity}", status_code=202)
-    async def unload(identity: str) -> dict[str, str]:
-        known(identity)
-        try:
-            await host.unload(identity)
-        except ValueError as error:
-            raise HTTPException(409, str(error)) from error
-        return {"status": host.records[identity]["status"]}
-
-    @fast.post("/api/characters/{identity}/restore", status_code=202)
-    async def restore(identity: str) -> dict[str, str]:
-        known(identity)
-        try:
-            await host.restore(identity, start=False)
-        except ValueError as error:
-            raise HTTPException(409, str(error)) from error
-        spawn_start(identity)
-        return {"status": "STARTING"}
-
-    @fast.post("/api/characters/{identity}/retry-start", status_code=202)
-    async def retry(identity: str) -> dict[str, str]:
-        known(identity)
-        try:
-            await host.retry_start(identity)
-        except ValueError as error:
-            raise HTTPException(409, str(error)) from error
-        spawn_start(identity)
-        return {"status": "STARTING"}
 
     @fast.get("/api/characters/{identity}/card")
     async def character_card(identity: str) -> dict[str, Any]:
         known(identity)
-        try:
-            card = await asyncio.to_thread(
-                load_card, Path(host.records[identity]["card_path"])
-            )
-        except (ValueError, OSError) as error:
-            raise HTTPException(
-                503, policy("api", "routes.copy.character_card_text", str)
-            ) from error
+        card = host.card
         return card.manifest.model_dump(mode="json") | {
             "canon": card.files["canon.md"].decode("utf-8"),
             "character_reference": card.files.get(
@@ -1780,13 +1762,8 @@ def build_host_app(host: _Host, *, launch_nonce: str | None) -> FastAPI:
     @fast.get("/api/characters/{identity}/assets/{key}")
     async def asset(identity: str, key: str) -> FileResponse:
         known(identity)
-        directory = Path(host.records[identity]["card_path"])
-        try:
-            card = load_card(directory)
-        except (ValueError, OSError) as error:
-            raise HTTPException(
-                503, policy("api", "routes.copy.asset_text_2", str)
-            ) from error
+        directory = BUILTIN_CARD
+        card = host.card
         if key not in card.manifest.assets:
             raise HTTPException(404, policy("api", "routes.copy.asset_text", str))
         return FileResponse(directory / card.manifest.assets[key])
@@ -1805,6 +1782,7 @@ def build_host_app(host: _Host, *, launch_nonce: str | None) -> FastAPI:
         return {"sequence": sequence, "event_id": f"presence:{sequence}"}
 
     async def dispatch(scope: Scope, receive: Receive, send: Send) -> None:
+        nonlocal bound
         path = scope["path"]
         if path.startswith("/api/characters/"):
             parts = path[len("/api/characters/") :].split("/", 1)
@@ -1818,26 +1796,24 @@ def build_host_app(host: _Host, *, launch_nonce: str | None) -> FastAPI:
                 status_code=404,
             )(scope, receive, send)
             return
-        record = host.records.get(identity)
-        app = host.apps.get(identity)
+        record, app = host.record, host.app
         response: Response | None = None
-        if record is None:
+        if identity != record["id"]:
             response = JSONResponse(
                 {"detail": policy("api", "routes.copy.known_text", str)},
                 status_code=404,
             )
-        elif record["status"] != "RUNNING" or app is None:
+        elif host.closing or record["status"] != "RUNNING" or app is None:
             response = JSONResponse(
                 {"detail": policy("api", "routes.copy.dispatch_text", str)},
                 status_code=503,
             )
-        elif scope["method"] in ("POST", "PUT", "DELETE"):
+        elif scope["method"] in ("POST", "PUT", "PATCH", "DELETE"):
             headers = dict(scope["headers"])
             expected = str(host.revision).encode()
-            # Legacy writes retain compatibility when Nyx is selected.
-            stale = identity != host.current_id or (
-                path.startswith("/api/characters/")
-                and headers.get(b"x-nyx-selection-revision") != expected
+            # Older clients use the scoped path and send the host revision.
+            stale = path.startswith("/api/characters/") and (
+                headers.get(b"x-nyx-selection-revision") != expected
             )
             if stale:
                 response = JSONResponse(
@@ -1848,26 +1824,23 @@ def build_host_app(host: _Host, *, launch_nonce: str | None) -> FastAPI:
             await response(scope, receive, send)
             return
         assert app is not None
-        if identity not in bound or bound[identity][0] is not app:
+        if bound is None:
             from nyx.runtime import root_event
 
-            bound[identity] = (
+            bound = build_app(
                 app,
-                build_app(
-                    app,
-                    root_event=root_event,
-                    max_epub_bytes=policy("runtime", "main._MAX_EPUB_BYTES", int),
-                    sse_queue_size=policy(
-                        "api", "routes.parameters.dispatch_sse_queue_size", int
-                    ),
-                    launch_nonce=launch_nonce,
+                root_event=root_event,
+                max_epub_bytes=policy("runtime", "main._MAX_EPUB_BYTES", int),
+                sse_queue_size=policy(
+                    "api", "routes.parameters.dispatch_sse_queue_size", int
                 ),
+                launch_nonce=launch_nonce,
             )
         task = asyncio.current_task()
         if task is not None:
-            host.requests[identity].add(task)
+            host.requests.add(task)
         try:
-            await bound[identity][1](
+            await bound(
                 {
                     **scope,
                     "path": relative,
@@ -1879,7 +1852,7 @@ def build_host_app(host: _Host, *, launch_nonce: str | None) -> FastAPI:
             )
         finally:
             if task is not None:
-                host.requests[identity].discard(task)
+                host.requests.discard(task)
 
     fast.mount("/api/characters", dispatch)
     fast.mount("/api", dispatch)

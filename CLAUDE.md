@@ -1,6 +1,6 @@
 # Nyx Agent
 
-Nyx Agent 是持续运行的桌面 AI 同伴：通过记忆、欲望、内在生命、活动和表达形成连续的陪伴体验，支持多角色与多端接入，同时作为 Python 求职作品集。
+Nyx Agent 是持续运行的桌面 AI 同伴：通过记忆、欲望、内在生命、活动和表达形成连续的陪伴体验，只运行内置尼克斯，支持多端接入与独立评测沙箱，同时作为 Python 求职作品集。
 
 技术栈：Python 3.11+ / FastAPI / LangGraph / SQLite、PostgreSQL；React 18 / TypeScript / Zustand / Vite / Tauri v2。
 

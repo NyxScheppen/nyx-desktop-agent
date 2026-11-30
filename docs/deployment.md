@@ -13,7 +13,7 @@
 | 服务 | 当前制品来源 | 修改后的同步方式 | 持久化 |
 |---|---|---|---|
 | `nyx-desktop-agent` | GitHub `main`，根 `Dockerfile` | 推送 `main` 后检查自动部署 | 托管 PostgreSQL + `/app/data` 卷 |
-| `nyx-frontend` | CLI 上传，`frontend/Dockerfile` | 单独上传 `frontend/`；推送 Git 不会更新它 | 无应用数据卷 |
+| `nyx-frontend` | CLI 上传，`frontend/Dockerfile` | 从提交单独打包上传前端及共享策略；推送 Git 不会更新它 | 无应用数据卷 |
 | `napcat` | 独立容器服务 | 只有其镜像/配置确实改变时单独部署 | `/app/.config/QQ` 卷保留登录态 |
 | `Postgres` | Railway 托管服务 | 应用修改不重建或清空数据库 | PostgreSQL 数据卷 |
 
@@ -95,14 +95,22 @@ railway deployment list --service nyx-desktop-agent --environment production --l
 
 ### 前端：单独上传
 
-先把前端修改提交并推送，核对 Git 差异与上传目录，再从仓库根执行：
+前端构建读取同一份 `nyx/settings/`。提交并推送后，从仓库根用 Git 生成只含前端和共享策略的构建目录。
 
 ```powershell
-railway up frontend --path-as-root --project b06ca77c-10d8-4b6d-9def-7f72558e12ed --service nyx-frontend --environment production --ci --message "frontend commit $(git rev-parse --short HEAD)"
+$stage = Join-Path ([IO.Path]::GetTempPath()) ("nyx-frontend-" + [guid]::NewGuid())
+New-Item -ItemType Directory -Path $stage | Out-Null
+$archive = "$stage.tar"
+git archive -o $archive HEAD frontend nyx/settings
+if ($LASTEXITCODE -ne 0) { throw "前端归档失败" }
+tar -xf $archive -C $stage
+if ($LASTEXITCODE -ne 0) { throw "前端解包失败" }
+Copy-Item -LiteralPath (Join-Path $stage "frontend/Dockerfile") -Destination (Join-Path $stage "Dockerfile")
+railway up $stage --path-as-root --project b06ca77c-10d8-4b6d-9def-7f72558e12ed --service nyx-frontend --environment production --ci --message "frontend commit $(git rev-parse --short HEAD)"
 railway deployment list --service nyx-frontend --environment production --limit 3
 ```
 
-上传只使用 `frontend/` 作为根；构建成功后仍要等新实例上线并验收。前后端均有改动时，
+构建成功后仍要等新实例上线并验收。验收后可清理本次的临时归档和解包目录。前后端均有改动时，
 分别核对两个服务的部署；不兼容 API 变更应先另定切换方案，不能仅靠顺序发布保证兼容。
 仅修改后端时不要顺手重新部署 NapCat/Postgres，避免额外中断。
 

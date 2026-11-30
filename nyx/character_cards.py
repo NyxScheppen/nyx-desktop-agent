@@ -1,12 +1,10 @@
-"""Native character card data and bounded, non-executable package validation."""
+"""Validate and load the built-in Nyx character card."""
 
 import io
 import re
 import stat
-import zipfile
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import Any
 
 import yaml
 from PIL import Image
@@ -215,108 +213,6 @@ def _validate(files: dict[str, bytes]) -> CharacterCard:
     return card
 
 
-def read_package(data: bytes) -> CharacterCard:
-    """Read and validate an archive entirely before reserving a role slot."""
-    if len(data) > MAX_CARD_BYTES:
-        raise ValueError(
-            policy("character", "character_cards.copy.read_package_text", str)
-        )
-    files: dict[str, bytes] = {}
-    seen: set[str] = set()
-    regular: set[str] = set()
-    total = 0
-    try:
-        with zipfile.ZipFile(io.BytesIO(data)) as archive:
-            for entry in archive.infolist():
-                name = safe_path(
-                    entry.filename.rstrip("/") if entry.is_dir() else entry.filename
-                )
-                if name.casefold() in seen:
-                    raise ValueError(
-                        policy(
-                            "character", "character_cards.copy.read_package_text_3", str
-                        )
-                    )
-                normalized = name.casefold()
-                if any(
-                    parent.as_posix() in regular
-                    for parent in PurePosixPath(normalized).parents
-                ):
-                    raise ValueError(
-                        policy(
-                            "character", "character_cards.copy.read_package_text_4", str
-                        )
-                    )
-                if not entry.is_dir() and any(
-                    p.startswith(normalized + "/") for p in seen
-                ):
-                    raise ValueError(
-                        policy(
-                            "character", "character_cards.copy.read_package_text_4", str
-                        )
-                    )
-                seen.add(normalized)
-                if stat.S_ISLNK(entry.external_attr >> 16):
-                    raise ValueError(
-                        policy("character", "character_cards.copy.load_card_text", str)
-                    )
-                if entry.is_dir():
-                    continue
-                regular.add(normalized)
-                if name not in {
-                    "card.yaml",
-                    "canon.md",
-                    "character-reference.md",
-                    "ask.md",
-                } and not name.startswith("assets/"):
-                    raise ValueError(
-                        policy(
-                            "character", "character_cards.copy.load_card_text_2", str
-                        )
-                    )
-                if entry.file_size > MAX_CARD_BYTES - total:
-                    raise ValueError(
-                        policy(
-                            "character", "character_cards.copy.read_package_text_5", str
-                        )
-                    )
-                with archive.open(entry) as stream:
-                    payload = stream.read(MAX_CARD_BYTES - total + 1)
-                total += len(payload)
-                if total > MAX_CARD_BYTES:
-                    raise ValueError(
-                        policy(
-                            "character", "character_cards.copy.read_package_text_5", str
-                        )
-                    )
-                files[name] = payload
-    except (zipfile.BadZipFile, RuntimeError, EOFError) as error:
-        raise ValueError(
-            policy("character", "character_cards.copy.read_package_text_2", str)
-        ) from error
-    return _validate(files)
-
-
-def build_package(
-    manifest: dict[str, Any], canon: str, assets: dict[str, bytes]
-) -> bytes:
-    """Build and validate a standard card archive from structured form data."""
-    files: dict[str, bytes] = {
-        "card.yaml": yaml.safe_dump(
-            manifest, allow_unicode=True, sort_keys=False
-        ).encode("utf-8"),
-        "canon.md": canon.encode("utf-8"),
-    }
-    for key, payload in assets.items():
-        files[f"assets/{key}"] = payload
-    _validate(files)
-    output = io.BytesIO()
-    with zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED) as archive:
-        for name, payload in files.items():
-            archive.writestr(name, payload)
-    return output.getvalue()
-
-
 def load_card(directory: Path) -> CharacterCard:
     """Read a fixed installed snapshot (or the packaged built-in Nyx card)."""
     files: dict[str, bytes] = {}
@@ -344,7 +240,7 @@ def load_card(directory: Path) -> CharacterCard:
         total += len(payload)
         if total > MAX_CARD_BYTES:
             raise ValueError(
-                policy("character", "character_cards.copy.read_package_text", str)
+                policy("character", "character_cards.copy.card_too_large", str)
             )
         files[name] = payload
     return _validate(files)

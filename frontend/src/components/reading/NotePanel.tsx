@@ -10,7 +10,7 @@ import Modal from "../layout/Modal";
 export default function NotePanel({ onClose, page, writeOnly, onWrite }: {
   onClose: () => void; page?: boolean; writeOnly?: boolean; onWrite?: () => void;
 }) {
-  const name = useCharacterStore((s) => s.registry?.characters.find((r) => r.id === s.registry?.current_id)?.name ?? readingPolicy.copy.NotePanel.text);
+  const name = useCharacterStore((s) => s.character?.name ?? readingPolicy.copy.NotePanel.text);
   const bookId = useReaderStore((s) => s.bookId);
   const paragraph = useReaderStore((s) => s.paragraphs.find((item) => item.index === s.userPosition));
   const notes = useReaderStore((s) => s.notes);

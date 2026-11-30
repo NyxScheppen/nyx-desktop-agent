@@ -1,6 +1,6 @@
 # Nyx Agent
 
-持续运行的桌面 AI 同伴：记住共同经历，形成欲望，安排活动，在合适的时候主动表达。支持角色卡、共读、多角色，以及桌面、浏览器和 QQ 接入。
+持续运行的桌面 AI 同伴：记住共同经历，形成欲望，安排活动，在合适的时候主动表达。尼克斯支持共读、评测沙箱，以及桌面、浏览器和 QQ 接入。
 
 后端：Python 3.11+ / FastAPI / LangGraph / SQLite、PostgreSQL。前端：React 18 / TypeScript / Zustand / Vite / Tauri v2。
 

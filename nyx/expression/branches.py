@@ -12,7 +12,7 @@ from nyx.llm.client import LlmClient
 from nyx.memory.conversation_chunks import text_tokens
 from nyx.memory.facts import format_source_time, is_fact_query, parse_fact_extraction
 from nyx.policy import policy
-from nyx.types import LlmMessage
+from nyx.types import LlmMessage, ReplyAnnotation
 
 _PAGE = policy("expression", "conversation_branches.page_size", int)
 _RECENT = policy("expression", "conversation_branches.recent_turns", int)
@@ -23,6 +23,10 @@ _LOGGER = logging.getLogger(__name__)
 
 class BranchConflict(ValueError):
     """The requested operation no longer matches the branch state."""
+
+
+class InvalidBranchAnnotation(ValueError):
+    """The selected text is outside the branch's visible speech."""
 
 
 @dataclass(frozen=True)
@@ -46,6 +50,8 @@ class BranchTurn:
     inputs: list[BranchInput]
     reply: str
     previous_turn_id: str | None = None
+    reply_kind: str | None = None
+    annotation: ReplyAnnotation | None = None
 
 
 @dataclass(frozen=True)
@@ -55,6 +61,8 @@ class ConversationBranch:
     cut_turn_id: str
     head_turn_id: str
     created_at: float
+    name: str | None = None
+    before_turn: bool = False
 
 
 class Branches:
@@ -97,11 +105,15 @@ class Branches:
         identity: str,
         parent_id: str | None,
         cut_turn_id: str,
+        name: str | None = None,
+        before_turn: bool = False,
     ) -> ConversationBranch:
         async with self.db.transaction():
             existing = await self._find(identity)
             if existing is not None:
-                return self._check_fork(existing, parent_id, cut_turn_id)
+                return self._check_fork(
+                    existing, parent_id, cut_turn_id, name, before_turn,
+                )
             if parent_id is None:
                 prefix = await self._main_turns(cut_turn_id=cut_turn_id)
             else:
@@ -111,17 +123,26 @@ class Branches:
                 prefix = await self._turns(parent_id, before=cut.position + 1)
             if not prefix or prefix[0].id != cut_turn_id:
                 raise KeyError(cut_turn_id)
+            if before_turn:
+                prefix = prefix[1:]
             created = ConversationBranch(
-                identity, parent_id, cut_turn_id, cut_turn_id, time.time()
+                identity, parent_id, cut_turn_id, prefix[0].id if prefix else identity,
+                time.time(), name, before_turn,
             )
             cursor = await self.db.conn.execute(
-                "INSERT INTO conversation_branch VALUES (?, ?, ?, ?, ?) "
+                "INSERT INTO conversation_branch "
+                "(id, parent_id, cut_turn_id, head_turn_id, created_at, "
+                "name, before_turn) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?) "
                 "ON CONFLICT (id) DO NOTHING",
-                (identity, parent_id, cut_turn_id, cut_turn_id, created.created_at),
+                (identity, parent_id, cut_turn_id, created.head_turn_id,
+                 created.created_at, name, int(before_turn)),
             )
             if cursor.rowcount == 0:
                 existing = await self._get(identity)
-                return self._check_fork(existing, parent_id, cut_turn_id)
+                return self._check_fork(
+                    existing, parent_id, cut_turn_id, name, before_turn,
+                )
             previous = None
             for position, turn in enumerate(reversed(prefix), start=1):
                 await self._insert(
@@ -140,8 +161,12 @@ class Branches:
         branch: ConversationBranch,
         parent_id: str | None,
         cut_turn_id: str,
+        name: str | None,
+        before_turn: bool,
     ) -> ConversationBranch:
-        if (branch.parent_id, branch.cut_turn_id) != (parent_id, cut_turn_id):
+        if (branch.parent_id, branch.cut_turn_id, branch.name, branch.before_turn) != (
+            parent_id, cut_turn_id, name, before_turn,
+        ):
             raise BranchConflict(branch.id)
         return branch
 
@@ -151,15 +176,32 @@ class Branches:
         identity: str,
         expected_head: str,
         message: str,
+        annotation: ReplyAnnotation | None = None,
     ) -> BranchTurn:
         async with self.db.transaction():
-            existing = await self._retry(branch_id, identity, expected_head, message)
+            existing = await self._retry(
+                branch_id, identity, expected_head, message, annotation,
+            )
             if existing is not None:
                 return existing
             if (await self._get(branch_id)).head_turn_id != expected_head:
                 raise BranchConflict(branch_id)
             history = await self._turns(branch_id)
-        messages, evidence = self._context(history, message)
+        if annotation is not None:
+            anchor = next(
+                (turn for turn in history if turn.id == annotation["reply_event_id"]),
+                None,
+            )
+            if (
+                anchor is None
+                or anchor.reply_kind != "speak"
+                or annotation["quote"] not in anchor.reply
+                or annotation["comment"] != message
+            ):
+                raise InvalidBranchAnnotation(branch_id)
+        messages, evidence = self._context(
+            history, self._annotation_context(message, annotation)
+        )
         answer = await self.generate(messages, evidence, identity)
         if not answer.strip():
             raise RuntimeError(
@@ -167,11 +209,13 @@ class Branches:
             )
         turn = BranchTurn(
             identity,
-            history[0].position + 1,
+            history[0].position + 1 if history else 1,
             time.time(),
             [BranchInput(identity, message)],
             answer,
             expected_head,
+            "speak",
+            annotation,
         )
         async with self.db.transaction():
             cursor = await self.db.conn.execute(
@@ -185,6 +229,7 @@ class Branches:
                     identity,
                     expected_head,
                     message,
+                    annotation,
                 )
                 if existing is None:
                     raise BranchConflict(branch_id)
@@ -248,17 +293,26 @@ class Branches:
             row["cut_turn_id"],
             row["head_turn_id"],
             row["created_at"],
+            row["name"],
+            bool(row["before_turn"]),
         )
 
     @staticmethod
     def _turn(row: Any) -> BranchTurn:
+        inputs = [BranchInput(*item) for item in json.loads(row["inputs"])]
+        kind = row["reply_kind"]
+        if kind is None and len(inputs) == 1 and inputs[0].id == row["turn_id"]:
+            # Legacy branch-generated replies used the request ID for both.
+            kind = "speak"
         return BranchTurn(
             row["turn_id"],
             row["position"],
             row["timestamp"],
-            [BranchInput(*item) for item in json.loads(row["inputs"])],
+            inputs,
             row["reply"],
             row["previous_turn_id"],
+            kind,
+            json.loads(row["annotation"]) if row["annotation"] is not None else None,
         )
 
     async def _turns(
@@ -294,18 +348,23 @@ class Branches:
         identity: str,
         expected_head: str,
         message: str,
+        annotation: ReplyAnnotation | None,
     ) -> BranchTurn | None:
         turn = await self._find_turn(branch_id, identity)
         if turn is not None and (
             turn.previous_turn_id != expected_head
             or turn.inputs != [BranchInput(identity, message)]
+            or turn.annotation != annotation
         ):
             raise BranchConflict(identity)
         return turn
 
     async def _insert(self, branch_id: str, turn: BranchTurn) -> None:
         await self.db.conn.execute(
-            "INSERT INTO conversation_branch_turn VALUES (?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO conversation_branch_turn "
+            "(branch_id, position, turn_id, timestamp, inputs, reply, "
+            "previous_turn_id, reply_kind, annotation) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 branch_id,
                 turn.position,
@@ -317,8 +376,20 @@ class Branches:
                 ),
                 turn.reply,
                 turn.previous_turn_id,
+                turn.reply_kind,
+                json.dumps(turn.annotation, ensure_ascii=False)
+                if turn.annotation else None,
             ),
         )
+
+    @staticmethod
+    def _annotation_context(message: str, annotation: ReplyAnnotation | None) -> str:
+        if annotation is None:
+            return message
+        template = policy(
+            "expression", "conversation_branches.annotation_template", str,
+        )
+        return template.format(quote=annotation["quote"], comment=message)
 
     @staticmethod
     def _context(
@@ -332,7 +403,9 @@ class Branches:
         older = history
         for turn in history[:_RECENT]:
             entries: list[LlmMessage] = [
-                *(LlmMessage(role="user", content=item.text) for item in turn.inputs),
+                *(LlmMessage(role="user", content=Branches._annotation_context(
+                    item.text, turn.annotation,
+                )) for item in turn.inputs),
                 LlmMessage(role="assistant", content=turn.reply),
             ]
             size = sum(len(entry["content"]) for entry in entries)

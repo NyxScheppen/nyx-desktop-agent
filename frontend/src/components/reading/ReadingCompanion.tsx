@@ -18,7 +18,7 @@ export default function ReadingCompanion({ bookId, open, position, onJump, onOpe
   onJump: () => void;
   onOpenChange: (open: boolean) => void;
 }) {
-  const role = useCharacterStore((state) => state.registry?.characters.find((item) => item.id === state.registry?.current_id));
+  const role = useCharacterStore((state) => state.character);
   const messages = useChatStore((state) => state.messages);
   const notices = useAnnounceStore((state) => state.items);
   const busy = useChatStore((state) => state.isSending);

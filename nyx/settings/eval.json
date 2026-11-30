@@ -21,6 +21,39 @@
       }
     }
   },
+  "sandbox": {
+    "recent_limit": 100,
+    "model_key_env": "NYX_SANDBOX_MODEL_KEY",
+    "poll_interval_ms": 3000,
+    "response_timeout_seconds": 240,
+    "shutdown_timeout_seconds": 5,
+    "copy": {
+      "title": "评测",
+      "chat": "陪伴沙箱",
+      "eval": "评估",
+      "tests": "测试结果",
+      "clock": "沙箱时钟（北京时间）",
+      "advance": "推进 1 小时",
+      "state": "尼克斯的状态",
+      "activity": "活动",
+      "memory": "记忆",
+      "reflection": "反思",
+      "desire": "欲望",
+      "empty": "暂时没有记录。",
+      "loading": "正在读取沙箱…",
+      "busy": "沙箱正在运行…",
+      "message": "和沙箱里的尼克斯聊聊…",
+      "send": "发送",
+      "retry": "重试",
+      "unavailable": "沙箱操作未完成，请重试。",
+      "cleanup_failed": "沙箱临时目录清理失败。",
+      "restarted": "沙箱已关闭或重启，请刷新。",
+      "file_outside": "只能访问本次沙箱工作区中的文件。"
+    },
+    "templates": {
+      "clock": "第 {p0} 天 · {p1}"
+    }
+  },
   "rules": {
     "_OOC_STEP": 0.5,
     "_BLACKLIST": [
@@ -35,8 +68,8 @@
     ]
   },
   "frontend": {
-    "evalStore": {
-      "EVAL_PAGE_SIZE": 20
+    "EvalPanel": {
+      "page_size": 5
     }
   },
   "evaluator": {

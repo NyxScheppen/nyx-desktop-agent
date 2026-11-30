@@ -37,13 +37,25 @@ uv run --no-sync python scripts/run_e2e.py --only nyx-browser-acceptance
 
 ### 在网页和手机查看结果
 
-附加 `--report` 会把本次运行的起止时间、场景状态和用时写入 `data/e2e-report.json`，替换上一份报告。网页导航和手机侧栏的「测试结果」从连接的宿主读取该摘要。
+附加 `--report` 会把本次运行的起止时间、场景状态和用时写入 `data/e2e-report.json`，替换上一份报告。网页导航和手机侧栏的「评测」内，「测试结果」从连接的宿主读取该摘要。
 
 ```powershell
 uv run --no-sync python scripts/run_e2e.py --only nyx-p5-companion-continuity-e2e --report
 ```
 
 运行器在隔离环境中执行。报告可用 `--report <路径>` 写到指定位置。远程宿主读取其工作目录下的 `data/e2e-report.json`，可以将已生成的摘要放到该位置。报告只包含场景名、状态、时间和用时。
+
+## 陪伴沙箱
+
+在「评测」内打开「陪伴沙箱」。消息由内置尼克斯处理，点一次加号推进一个模拟小时，时钟采用北京时间。可查看活动、记忆、反思和欲望。沙箱数据随宿主退出清理。
+
+沙箱使用独立进程、临时 SQLite 与工作区，停用 OneBot、桌面观测、外部搜索及向量模型下载。模型调用发送给宿主配置的模型服务，调用记录留在沙箱。Tauri 展示沙箱前会暂停正式宿主的桌面采样与屏幕观测。
+
+隔离验收通过统一入口运行：
+
+~~~powershell
+uv run --no-sync python scripts/run_e2e.py --only nyx-p5-sandbox-e2e
+~~~
 
 ## 七日陪伴轨迹
 

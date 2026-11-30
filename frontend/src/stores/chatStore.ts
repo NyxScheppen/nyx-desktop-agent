@@ -33,6 +33,7 @@ export type ChatMessage = {
     | "reading_question";
   content: string;
   annotation?: ReplyAnnotation;
+  replyToIds?: string[];
   bookId?: string;
   scheduled?: boolean;
   planNudge?: boolean;
@@ -182,6 +183,10 @@ function toChatMessage(e: BackendEvent): ChatMessage | null {
     preloaded: true,
   };
   if (isUser && isReplyAnnotation(e.content.annotation)) msg.annotation = e.content.annotation;
+  if (e.type === "speak" || e.type === "ask") {
+    const inputs = e.content.reply_to_event_ids;
+    msg.replyToIds = Array.isArray(inputs) ? inputs as string[] : [e.correlation_id];
+  }
   if (e.type === "initiate_chat") {
     if (typeof e.content.book_id === "string") msg.bookId = e.content.book_id;
     msg.scheduled = typeof e.content.schedule_id === "string";
@@ -290,6 +295,9 @@ export const useChatStore = create<ChatState>((set, get) => {
       ...(preloaded ? { preloaded: true } : {}),
     };
     if (e.event === "user_message" && e.annotation) msg.annotation = e.annotation;
+    if (e.event === "speak" || e.event === "ask") {
+      msg.replyToIds = e.reply_to_event_ids ?? [e.correlation_id];
+    }
     if (e.event === "initiate_chat") {
       msg.bookId = e.book_id;
       msg.scheduled = e.schedule_id !== undefined;

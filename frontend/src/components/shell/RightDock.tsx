@@ -11,11 +11,8 @@ export type View =
   | "memory"
   | "behavior"
   | "eval"
-  | "simulation"
-  | "test-results"
   | "history"
-  | "settings"
-  | "character-create";
+  | "settings";
 
 type RightDockProps = {
   view: View; // 当前视图，用于高亮激活入口
@@ -47,8 +44,8 @@ export default function RightDock({ view, onSwitch, onOpenSettings, onReturnToPe
       ))}
       <button
         type="button"
-        className={`right-dock__entry right-dock__entry--settings${(view === "settings" || view === "character-create") ? " right-dock__entry--active" : ""}`}
-        aria-pressed={(view === "settings" || view === "character-create")}
+        className={`right-dock__entry right-dock__entry--settings${(view === "settings") ? " right-dock__entry--active" : ""}`}
+        aria-pressed={(view === "settings")}
         aria-label={frontendPolicy.copy.RightDock.aria_label}
         title={frontendPolicy.copy.RightDock.aria_label}
         onClick={onOpenSettings}

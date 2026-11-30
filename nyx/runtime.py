@@ -26,7 +26,7 @@ from nyx.policy import policy
 from nyx.types import ActivityContext, Event
 
 if TYPE_CHECKING:
-    from nyx.app_context import _Host
+    from nyx.app_context import _App, _Host
 
 DEFAULT_REFLECT_MIN_INTERVAL = policy(
     "runtime", "runtime.DEFAULT_REFLECT_MIN_INTERVAL", float
@@ -530,25 +530,36 @@ def _require_tick(event: Event, expected: TickType) -> None:
         raise ValueError(f"tick consumer {expected.value!r} received {actual!r}")
 
 
-async def tick_loop(
-    app: Any,
-    *,
-    tick_interval: float,
-    mutter_check_interval: float,
-    initiate_chat_interval: float,
-    reflect_check_interval: float,
-    root_event_factory: Callable[..., Event] = root_event,
-) -> None:
-    """Publish clock ticks and run expression timeout maintenance."""
+class TickSchedule:
+    """Run the same due checks for wall-clock polling and manual advancement."""
 
-    async def publish_tick(tick_type: TickType) -> None:
-        event = root_event_factory(
+    def __init__(
+        self,
+        app: Any,
+        *,
+        now: float,
+        mutter_check_interval: float,
+        initiate_chat_interval: float,
+        reflect_check_interval: float,
+        root_event_factory: Callable[..., Event] = root_event,
+    ) -> None:
+        self.app = app
+        self.root_event_factory = root_event_factory
+        self.grid = app.config.activity.grid_minutes * 60.0
+        self.last_block = 0.0
+        self.last_mutter = self.last_chat = self.last_reflect = now
+        self.mutter_check_interval = mutter_check_interval
+        self.initiate_chat_interval = initiate_chat_interval
+        self.reflect_check_interval = reflect_check_interval
+
+    async def _publish(self, tick_type: TickType) -> None:
+        event = self.root_event_factory(
             EventType.CLOCK_TICK, {"tick_type": tick_type.value}, Source.INTERNAL
         )
         attempt = 0
         while True:
             try:
-                await app.bus.publish(event)
+                await self.app.bus.publish(event)
                 return
             except EventAdmissionBusyError:
                 delay = min(
@@ -570,11 +581,8 @@ async def tick_loop(
                 )
                 await asyncio.sleep(delay)
 
-    grid = app.config.activity.grid_minutes * 60.0
-    last_block = 0.0
-    last_mutter = last_chat = last_reflect = time.time()
-    while True:
-        now = time.time()
+    async def step(self, now: float) -> None:
+        app = self.app
         service = getattr(app, "initiative", None)
         if (
             isinstance(service, Initiative)
@@ -584,21 +592,43 @@ async def tick_loop(
                 or (app.can_initiate() and await service.plans.next_nudge(now))
             )
         ):
-            await publish_tick(TickType.SCHEDULED_INTERACTION_CHECK)
-        if now - last_block >= grid:
-            await publish_tick(TickType.SCHEDULE_BLOCK_START)
-            await publish_tick(TickType.DESIRE_EVAL)
-            last_block = now
-        if now - last_mutter >= mutter_check_interval:
-            await publish_tick(TickType.MUTTER_CHECK)
-            last_mutter = now
-        if now - last_chat >= initiate_chat_interval:
-            await publish_tick(TickType.INITIATE_CHAT_CHECK)
-            last_chat = now
-        if now - last_reflect >= reflect_check_interval:
-            await publish_tick(TickType.REFLECTION_CHECK)
-            last_reflect = now
+            await self._publish(TickType.SCHEDULED_INTERACTION_CHECK)
+        if now - self.last_block >= self.grid:
+            await self._publish(TickType.SCHEDULE_BLOCK_START)
+            await self._publish(TickType.DESIRE_EVAL)
+            self.last_block = now
+        if now - self.last_mutter >= self.mutter_check_interval:
+            await self._publish(TickType.MUTTER_CHECK)
+            self.last_mutter = now
+        if now - self.last_chat >= self.initiate_chat_interval:
+            await self._publish(TickType.INITIATE_CHAT_CHECK)
+            self.last_chat = now
+        if now - self.last_reflect >= self.reflect_check_interval:
+            await self._publish(TickType.REFLECTION_CHECK)
+            self.last_reflect = now
         await app.expression.check_timeouts(now)
+
+
+async def tick_loop(
+    app: Any,
+    *,
+    tick_interval: float,
+    mutter_check_interval: float,
+    initiate_chat_interval: float,
+    reflect_check_interval: float,
+    root_event_factory: Callable[..., Event] = root_event,
+) -> None:
+    """Publish clock ticks and run expression timeout maintenance."""
+    schedule = TickSchedule(
+        app,
+        now=time.time(),
+        mutter_check_interval=mutter_check_interval,
+        initiate_chat_interval=initiate_chat_interval,
+        reflect_check_interval=reflect_check_interval,
+        root_event_factory=root_event_factory,
+    )
+    while True:
+        await schedule.step(time.time())
         await asyncio.sleep(tick_interval)
 
 
@@ -690,9 +720,8 @@ async def vision_loop(app: Any) -> None:
         await asyncio.sleep(app.config.vision.interval_seconds)
 
 
-async def run_character(host: "_Host", identity: str) -> None:
-    """A fatal role loop closes admission for this role, without exiting the host."""
-    app = host.apps[identity]
+async def run_character(host: "_Host", app: "_App") -> None:
+    """A fatal Nyx loop closes admission while keeping the host available."""
     tasks = [
         asyncio.create_task(
             supervise_bus(
@@ -741,7 +770,7 @@ async def run_character(host: "_Host", identity: str) -> None:
         tasks.append(app.transport_task)
     try:
         done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-        stopping = host.closing or host.records[identity]["status"] == "STOPPING"
+        stopping = host.closing
         for task in done:
             if stopping and task is not tasks[0] and task.cancelled():
                 continue
@@ -749,21 +778,21 @@ async def run_character(host: "_Host", identity: str) -> None:
         if stopping:
             # Stopping the clock must leave accepted deliveries alive for drain.
             await tasks[0]
-        elif host.records[identity]["status"] == "RUNNING":
+        elif host.record["status"] == "RUNNING":
             raise RuntimeError(
                 policy("runtime", "runtime.copy.run_character_text_2", str)
             )
     except asyncio.CancelledError:
         raise
     except Exception as error:
-        record = dict(host.records[identity])
+        record = dict(host.record)
         if record["status"] == "RUNNING":
             record.update(status="FAILED", error=f"{type(error).__name__}: {error}")
             await host.save_record(record)
         await app.reading.quiesce()
         await app.activity.quiesce()
         logging.getLogger(__name__).exception(
-            policy("runtime", "runtime.copy.run_character_text", str), identity
+            policy("runtime", "runtime.copy.run_character_text", str), app.character_id
         )
     finally:
         for task in tasks:
@@ -771,9 +800,8 @@ async def run_character(host: "_Host", identity: str) -> None:
         await asyncio.gather(*tasks, return_exceptions=True)
 
 
-async def stop_character(host: "_Host", identity: str) -> bool:
+async def stop_character(host: "_Host", app: "_App") -> bool:
     """Bounded stop; never close a DB underneath a cancellation-resistant writer."""
-    app = host.apps[identity]
     if app.transport is not None:
         await app.transport.quiesce()
     if app.transport_task is not None:
@@ -806,7 +834,7 @@ async def stop_character(host: "_Host", identity: str) -> bool:
             return False
     await app.reading.quiesce()
     await app.activity.quiesce()
-    live = set(host.requests.get(identity, set())) | set(app.reading._background_tasks)
+    live = host.requests | set(app.reading._background_tasks)
     if app.activity._task is not None:
         live.add(app.activity._task)
     live = {task for task in live if not task.done()}
@@ -833,7 +861,7 @@ async def stop_character(host: "_Host", identity: str) -> bool:
         timeout=policy("runtime", "runtime.parameters.stop_character_timeout_8", int)
     ):
         return False
-    lifecycle = host.lifecycle.get(identity)
+    lifecycle = host.lifecycle
     if lifecycle is not None and not lifecycle.done():
         lifecycle.cancel()
         _, pending = await asyncio.wait(
@@ -878,45 +906,22 @@ async def stop_character(host: "_Host", identity: str) -> bool:
 
 
 async def host_presence_loop(host: "_Host") -> None:
-    """Fanout recipients independently and finish interrupted unloads."""
+    """Keep the desktop lease and Nyx's pending observations current."""
     while True:
         host.expire_desktop()
-        for identity in list(host.apps):
-            if host.records[identity]["status"] == "RUNNING":
-                previous = host.presence_tasks.get(identity)
-                if previous is None or previous.done():
-                    if previous is not None and not previous.cancelled():
-                        try:
-                            previous.result()
-                        except Exception:
-                            logging.getLogger(__name__).exception(
-                                policy(
-                                    "runtime",
-                                    "runtime.copy.host_presence_loop_text",
-                                    str,
-                                ),
-                                identity,
-                            )
-                    host.presence_tasks[identity] = asyncio.create_task(
-                        host.flush_presence(identity)
+        previous = host.presence_task
+        if host.record["status"] == "RUNNING" and (
+            previous is None or previous.done()
+        ):
+            if previous is not None and not previous.cancelled():
+                try:
+                    previous.result()
+                except Exception:
+                    logging.getLogger(__name__).exception(
+                        policy("runtime", "runtime.copy.host_presence_loop_text", str),
+                        host.record["id"],
                     )
-        for identity in list(host.records):
-            if host.records[identity]["status"] == "STOPPING":
-                previous = host.stopping.get(identity)
-                if previous is None or previous.done():
-                    if previous is not None and not previous.cancelled():
-                        try:
-                            previous.result()
-                        except Exception:
-                            logging.getLogger(__name__).exception(
-                                policy(
-                                    "runtime",
-                                    "runtime.copy.host_presence_loop_text_2",
-                                    str,
-                                ),
-                                identity,
-                            )
-                    host.stopping[identity] = asyncio.create_task(host.unload(identity))
+            host.presence_task = asyncio.create_task(host.flush_presence())
         await asyncio.sleep(
             policy(
                 "runtime", "runtime.parameters.host_presence_loop_value_factor", float
@@ -925,13 +930,13 @@ async def host_presence_loop(host: "_Host") -> None:
 
 
 async def host_vision_loop(host: "_Host") -> None:
-    """Discard a screen result if selection changed during generation."""
+    """Discard screen results after the desktop observation state changes."""
     from nyx.activity.screen import ScreenObserver, capture_screen
     from nyx.llm.vision import VisionClient
 
     observer: ScreenObserver | None = None
     while True:
-        if not host.desktop_connected():
+        if not host.desktop_observation_enabled():
             observer = None
             await asyncio.sleep(policy("runtime", "runtime.idle_poll_seconds", int))
             continue
@@ -940,15 +945,13 @@ async def host_vision_loop(host: "_Host") -> None:
             observer = ScreenObserver(
                 capture_screen, vision.describe, host.config.vision.interval_seconds
             )
-        identity, revision = host.current_id, host.revision
         generation = host.desktop_generation
         summary = await observer.sample_once()
         if (
-            summary and host.desktop_connected()
+            summary and host.desktop_observation_enabled()
             and generation == host.desktop_generation
-            and (identity, revision) == (host.current_id, host.revision)
         ):
-            app = host.apps.get(identity)
+            app = host.app
             if app is not None and app.can_initiate():
                 app.last_screen_summary = summary
         await asyncio.sleep(host.config.vision.interval_seconds)

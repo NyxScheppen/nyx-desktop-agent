@@ -19,10 +19,8 @@ import threading
 import time
 from contextlib import asynccontextmanager
 from dataclasses import replace
-from io import BytesIO
 from unittest.mock import patch
 from uuid import uuid4
-from zipfile import ZipFile
 
 import httpx
 import uvicorn
@@ -38,26 +36,6 @@ from nyx.enums import EventType, Source, TickType
 from nyx.runtime import root_event
 from nyx.types import Event, LLMOutput, Tool
 from nyx.enums import InteractionKind
-
-
-def alice_package() -> bytes:
-    card = {
-        "schema_version": 2,
-        "id": "alice",
-        "name": "Alice",
-        "inner_document": [{
-            "section": "identity",
-            "id": "self-understanding",
-            "title": "自我理解",
-            "content": "Alice",
-        }],
-        "long_term_desires": [],
-    }
-    data = BytesIO()
-    with ZipFile(data, "w") as archive:
-        archive.writestr("card.yaml", json.dumps(card, ensure_ascii=False))
-        archive.writestr("canon.md", "你是 Alice。")
-    return data.getvalue()
 
 
 class Model:
@@ -127,7 +105,7 @@ async def until(check, timeout=15):
 
 
 @asynccontextmanager
-async def fixture(folder, model, *, fast=False, port=0, postgres=False, crash=None, onebot_url=None, run_bus=True):
+async def fixture(folder, model, *, fast=False, port=0, postgres=False, crash=None, onebot_url=None, run_bus=True, auth_token=""):
     folder.mkdir(parents=True, exist_ok=True)
     config = Config()
     config.expression.slow_threshold = 99 if fast else -1
@@ -149,7 +127,7 @@ async def fixture(folder, model, *, fast=False, port=0, postgres=False, crash=No
         return await original_connect(path, migrations=migrations,
                                       schema=f"{prefix}_{schema}" if prefix else schema)
 
-    environment = {"NYX_DB": str(folder / "role.db"), "NYX_AUTH_TOKEN": ""}
+    environment = {"NYX_DB": str(folder / "role.db"), "NYX_AUTH_TOKEN": auth_token}
     if onebot_url:
         environment["ONEBOT_ACCESS_TOKEN"] = "fixture-token"
     if not postgres:
@@ -168,7 +146,8 @@ async def fixture(folder, model, *, fast=False, port=0, postgres=False, crash=No
         except BaseException:
             sock.close()
             raise
-        app = host.apps["nyx"]
+        app = host.app
+        assert app is not None, host.record
         database = app.database
         tools = app.expression._tools
 
@@ -220,7 +199,10 @@ async def fixture(folder, model, *, fast=False, port=0, postgres=False, crash=No
                     )
                 )
             await until(started, timeout=30)
-            async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{selected_port}", headers={"Host": "127.0.0.1:8000", "X-Nyx-Selection-Revision": str(host.revision)}, timeout=20) as client:
+            headers = {"Host": "127.0.0.1:8000", "X-Nyx-Selection-Revision": str(host.revision)}
+            if auth_token:
+                headers["Authorization"] = f"Bearer {auth_token}"
+            async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{selected_port}", headers=headers, timeout=20) as client:
                 yield app, client, selected_port
         finally:
             model.release.set()
@@ -509,18 +491,10 @@ async def mixed_entry(folder, postgres):
                 event = await until(admitted)
                 assert event.timestamp == yesterday
                 third = await send(client, "再补一句", None)
-                host = app.host
-                await host.register(alice_package())
-                with patch.object(host.llm, "fork", return_value=Model()):
-                    await host.start("alice", run=False)
-                other = Event(str(uuid4()), time.time(), Source.EXTERNAL, EventType.USER_MESSAGE,
-                              {"message": "另一个角色", "discussion": None}, str(uuid4()))
-                await host.apps["alice"].bus.publish(other)
                 model.release.set()
                 await terminal(queue, first)
                 await settled(app, [first, event.id, third])
                 assert len([e for e in await app.bus.list_events(event_type=EventType.USER_MESSAGE) if e.id == event.id]) == 1
-                assert await app.bus.get_event(other.id) is None
                 async def forwarded():
                     if app.transport_task.done():
                         app.transport_task.result()
@@ -713,6 +687,96 @@ async def crash_restart(folder, point, postgres):
                 await asyncio.to_thread(child.wait, 5)
 
 
+async def single_role_upgrade(folder, postgres):
+    """Reopen a legacy host that had selected another role and archived Nyx."""
+    token = "singleton-test-host"
+    async with fixture(folder, Model(), fast=True, postgres=postgres, auth_token=token) as (app, client, _):
+        host = app.host
+        assert host is not None
+        identity = await send(client, "升级后仍需保留的聊天内容")
+        await settled(app, [identity])
+        revision = host.revision
+        pairing = await client.post("/api/devices/pairing", json={"name": "旧手机"})
+        assert pairing.status_code == 200, pairing.text
+        paired = await client.post(
+            "/api/devices/pair",
+            json={"code": pairing.json()["code"], "name": "旧手机"},
+            headers={"Authorization": ""},
+        )
+        assert paired.status_code == 200, paired.text
+        credential = paired.json()["access_token"]
+        legacy = folder / "data" / "characters" / "alice"
+        legacy.mkdir(parents=True)
+        card_dir = legacy / "card"
+        workspace = legacy / "workspace"
+        card_dir.mkdir()
+        workspace.mkdir()
+        database = legacy / "alice.db"
+        database.write_bytes(b"retired-database")
+        marker = workspace / "retired.txt"
+        marker.write_text("旧角色存档", encoding="utf-8")
+        record = {
+            "id": "alice", "name": "Alice", "status": "RUNNING", "error": None,
+            "db_path": str(database), "card_path": str(card_dir),
+            "workspace": str(workspace),
+        }
+        raw = json.dumps(record)
+        nyx = {**host.record, "status": "ARCHIVED"}
+    # Seed the old selection and rows after graceful shutdown, without running Alice.
+    async with fixture(folder, Model(), fast=True, postgres=postgres, auth_token=token) as (app, _, _):
+        host = app.host
+        assert host is not None
+        async with host.database.transaction() as conn:
+            await conn.execute("INSERT INTO characters VALUES (?, ?)", ("alice", raw))
+            await conn.execute(
+                "UPDATE characters SET record=? WHERE id='nyx'", (json.dumps(nyx),),
+            )
+            await conn.execute(
+                "UPDATE selection SET character_id='alice', revision=? WHERE id='self'",
+                (revision + 1,),
+            )
+    async with fixture(folder, Model(), fast=True, postgres=postgres, auth_token=token) as (app, client, _):
+        host = app.host
+        assert host is not None and host.app is app
+        roles = (await client.get("/api/characters")).json()
+        assert roles["current_id"] == "nyx" and roles["selection_revision"] > revision + 1
+        assert [role["id"] for role in roles["characters"]] == ["nyx"]
+        assert await app.bus.get_event(identity) is not None
+        assert (await client.get("/api/characters/nyx/card")).json()["id"] == "nyx"
+        assert (await client.get("/api/characters/alice/state")).status_code == 404
+        assert (await client.get("/api/characters/alice/card")).status_code == 404
+        ops = [
+            ("PUT", "/api/characters/current"), ("POST", "/api/characters"),
+            ("POST", "/api/characters/create"), ("DELETE", "/api/characters/nyx"),
+            ("POST", "/api/characters/alice/restore"),
+            ("POST", "/api/characters/nyx/retry-start"),
+        ]
+        for method, path in ops:
+            response = await client.request(method, path)
+            assert response.status_code == 410, (path, response.text)
+        stale = await client.post(
+            "/api/characters/nyx/chat",
+            json={"message": "旧宿主的迟到请求"},
+            headers={"X-Nyx-Selection-Revision": str(revision)},
+        )
+        assert stale.status_code == 409, stale.text
+        phone = {"Authorization": f"Bearer {credential}"}
+        assert (await client.get("/api/state", headers=phone)).status_code == 200
+        assert (await client.get("/api/devices", headers=phone)).status_code == 403
+        new = await client.post("/api/chat", json={"message": "升级后的手机消息"}, headers=phone)
+        assert new.status_code == 200, new.text
+        await settled(app, [new.json()["event_id"]])
+        async with host.database.lock:
+            saved = await (await host.database.conn.execute(
+                "SELECT record FROM characters WHERE id='alice'"
+            )).fetchone()
+        assert saved["record"] == raw and database.read_bytes() == b"retired-database"
+        assert marker.read_text(encoding="utf-8") == "旧角色存档"
+        assert workspace.resolve() in host.blocked_paths()
+        assert database.resolve() in host.blocked_paths()
+        report("single-role-upgrade", [identity], backend="postgres" if postgres else "sqlite")
+
+
 async def direct_and_legacy(folder, postgres):
     if not postgres:
         folder.mkdir(parents=True)
@@ -796,6 +860,7 @@ async def main(args):
             if args.serve:
                 await serve(folder)
                 return
+            await single_role_upgrade(folder / "single-role", args.postgres)
             await ordinary(folder / "E01", "E01", postgres=args.postgres)
             await ordinary(folder / "E02-single", "E02-single", phase="reply", fast=True, texts=["你好"], postgres=args.postgres)
             for mode in ("answer", "ask", "fallback"):

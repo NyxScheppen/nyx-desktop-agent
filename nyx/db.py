@@ -1682,6 +1682,18 @@ _MIGRATIONS: list[tuple[int, list[str]]] = [
             "REFERENCES event_log(id), PRIMARY KEY (plan_id, reason, anchor_at))",
         ],
     ),
+    (
+        64,
+        [
+            "ALTER TABLE conversation_branch ADD COLUMN name TEXT",
+            "ALTER TABLE conversation_branch ADD COLUMN "
+            "before_turn INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE conversation_branch_turn ADD COLUMN reply_kind TEXT",
+            "ALTER TABLE conversation_branch_turn ADD COLUMN annotation TEXT",
+            "UPDATE conversation_branch_turn SET reply_kind=(SELECT e.type "
+            "FROM event_log e WHERE e.id=turn_id AND e.type IN ('speak','ask'))",
+        ],
+    ),
 ]
 
 

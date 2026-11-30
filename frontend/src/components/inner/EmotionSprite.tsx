@@ -21,7 +21,7 @@ type EmotionSpriteProps = {
 // emotion 传入则覆盖（临时情绪）；current === null 且未传 emotion 时返回 null，不崩（03 §3）。
 export default function EmotionSprite({ size = "large", emotion }: EmotionSpriteProps) {
   const current = useInnerLifeStore((s) => s.current?.emotion);
-  const role = useCharacterStore((s) => s.registry?.characters.find((role) => role.id === s.registry?.current_id));
+  const role = useCharacterStore((s) => s.character);
   const token = useConnectionStore((s) => s.token);
   const resolved = emotion ?? current;
   const asset = role?.assets[resolved ?? "neutral"] ?? role?.assets.avatar;

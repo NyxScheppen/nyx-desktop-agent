@@ -642,6 +642,7 @@ class ExpressionFacade:
             identity, position, event.timestamp,
             [BranchInput(item.id, item.content["message"]) for item in inputs],
             await self._delivered_reply_text(event),
+            reply_kind=event.type.value,
         )
 
     async def generate_branch_reply(

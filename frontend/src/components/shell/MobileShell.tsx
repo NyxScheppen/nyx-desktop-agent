@@ -1,31 +1,30 @@
 import { useEffect, useRef, useState, type CSSProperties } from "react";
 import frontendPolicy from "../../../../nyx/settings/frontend.json";
-import expressionPolicy from "../../../../nyx/settings/expression.json";
 import readingPolicy from "../../../../nyx/settings/reading.json";
 import { useReaderStore } from "../../stores/readerStore";
 import { useCharacterStore } from "../../stores/characterStore";
-import ChatInput from "../chat/ChatInput";
 import ConversationBranches from "../chat/ConversationBranches";
-import MessageList from "../chat/MessageList";
 import BookshelfView from "../reading/BookshelfView";
 import ReaderView, { type ReaderPage } from "../reading/ReaderView";
 import EmotionSprite from "../inner/EmotionSprite";
 import AnnounceLayer from "../AnnounceLayer";
 import type { ChatMessage } from "../../stores/chatStore";
 import type { View } from "./RightDock";
+import type { ReviewTab } from "../panels/CompanionSimulation";
 import "./mobile.css";
 
 const copy = frontendPolicy.copy.Mobile;
-const branchCopy = expressionPolicy.conversation_branches.copy;
 const settings = frontendPolicy.copy.RightDock.aria_label;
 const library = copy.library;
 const entries = frontendPolicy.frontend.RightDock.ENTRIES;
 
-type Route = { view: string; book?: string; page?: ReaderPage };
+type Route = { view: string; book?: string; page?: ReaderPage; reviewTab?: ReviewTab };
 const readerPages = new Set<string>(["contents", "highlights", "bookmarks", "notes", "new-note", "companion"]);
 
 function readRoute(): Route {
   const [view, encodedBook, page] = window.location.hash.slice(1).split("/");
+  if (view === "simulation") return { view: "eval", reviewTab: "chat" };
+  if (view === "test-results") return { view: "eval", reviewTab: "tests" };
   if (view === "reader" && encodedBook) {
     try {
       return { view, book: decodeURIComponent(encodedBook), page: readerPages.has(page) ? page as ReaderPage : undefined };
@@ -33,7 +32,7 @@ function readRoute(): Route {
       return { view: "library" };
     }
   }
-  return { view: view === "library" || view === "settings" || view === "branches"
+  return { view: view === "library" || view === "settings"
     || entries.some((entry) => entry.view === view && view !== "history") ? view : "chat" };
 }
 
@@ -41,11 +40,11 @@ export default function MobileShell({ style, messages, now, renderPanel }: {
   style: CSSProperties;
   messages: ChatMessage[];
   now: Date;
-  renderPanel: (view: View) => React.ReactNode;
+  renderPanel: (view: View, reviewTab?: ReviewTab) => React.ReactNode;
 }) {
   const [route, setRoute] = useState(readRoute);
   const drawer = useRef<HTMLDialogElement>(null);
-  const role = useCharacterStore((s) => s.registry?.characters.find((item) => item.id === s.registry?.current_id));
+  const role = useCharacterStore((s) => s.character);
   const bookId = useReaderStore((s) => s.bookId);
   const bookError = useReaderStore((s) => s.booksError);
   const books = useReaderStore((s) => s.books);
@@ -60,7 +59,9 @@ export default function MobileShell({ style, messages, now, renderPanel }: {
     }
     window.addEventListener("hashchange", changed);
     function back(event: Event) {
+      const branchDialog = document.querySelector(".conversation-branch-dialog[open]");
       if (drawer.current?.open) drawer.current.close();
+      else if (branchDialog) branchDialog.dispatchEvent(new Event("cancel", { cancelable: true }));
       else if ((event as CustomEvent<boolean>).detail) window.history.back();
       else if (window.location.hash) window.location.hash = "chat";
     }
@@ -111,14 +112,13 @@ export default function MobileShell({ style, messages, now, renderPanel }: {
 
   const title = route.view === "reader" ? books.find((book) => book.id === target)?.title ?? readingPolicy.copy.ReaderView.text
     : route.view === "chat" ? copy.chat
-    : route.view === "branches" ? branchCopy.title
     : route.view === "library" ? library
     : route.view === "settings" ? settings
     : entries.find((entry) => entry.view === route.view)?.label;
   const sections = [
-    { name: copy.daily, views: ["chat", "branches", "library", "plans", "activity", "memory"] },
+    { name: copy.daily, views: ["chat", "library", "plans", "activity", "memory"] },
     { name: role?.name ?? copy.character, views: ["inner", "desire", "creation"] },
-    { name: copy.management, views: ["behavior", "eval", "simulation", "test-results", "settings"] },
+    { name: copy.management, views: ["behavior", "eval", "settings"] },
   ];
   const active = route.view === "reader" ? "library" : route.view;
   const reading = route.view === "reader" && !bookError && bookId === target;
@@ -128,19 +128,13 @@ export default function MobileShell({ style, messages, now, renderPanel }: {
       {!reading && <header className="nyx-mobile__header">
         <button type="button" aria-label={copy.menu} onClick={() => drawer.current?.showModal()}>☰</button>
         <h1>{title}</h1>
-        {route.view === "chat" &&
-          <button type="button" onClick={() => go("branches")}>{branchCopy.title}</button>}
-        {route.view === "branches" &&
-          <button type="button" onClick={() => go("chat")}>{branchCopy.back_to_chat}</button>}
         {route.view === "reader" &&
           <button type="button" onClick={() => go("chat")}>{copy.chat}</button>}
       </header>}
       <div className="nyx-mobile__body">
         {route.view === "chat" && <section className="nyx-mobile__chat" aria-label={copy.chat}>
-          <MessageList messages={messages} now={now} onOpenBook={open} />
-          <ChatInput showReplyHint={false} />
+          <ConversationBranches messages={messages} now={now} onOpenBook={open} mobile />
         </section>}
-        {route.view === "branches" && <ConversationBranches />}
         {route.view === "library" && <div className="nyx-mobile__page"><BookshelfView onOpenBook={open} /></div>}
         {route.view === "reader" && <>
           {bookError && <div className="nyx-mobile__error">
@@ -163,8 +157,8 @@ export default function MobileShell({ style, messages, now, renderPanel }: {
             onCloseBook={() => go("library")}
           />}
         </>}
-        {!["chat", "branches", "library", "reader"].includes(route.view) &&
-          <div className="nyx-mobile__page">{renderPanel(route.view as View)}</div>}
+        {!["chat", "library", "reader"].includes(route.view) &&
+          <div className="nyx-mobile__page">{renderPanel(route.view as View, route.reviewTab)}</div>}
       </div>
       <dialog ref={drawer} className="nyx-mobile__drawer" aria-label={copy.menu}
         onClick={(event) => { if (event.target === event.currentTarget) event.currentTarget.close(); }}>
@@ -180,8 +174,8 @@ export default function MobileShell({ style, messages, now, renderPanel }: {
               {views.map((view) => {
                 const item = entries.find((entry) => entry.view === view);
                 const label = view === "library" ? library : view === "chat" ? copy.chat
-                  : view === "branches" ? branchCopy.title : view === "settings" ? settings : item?.label;
-                const icon = view === "library" ? "▤" : view === "branches" ? "⑂"
+                  : view === "settings" ? settings : item?.label;
+                const icon = view === "library" ? "▤"
                   : view === "settings" ? "⚙" : item?.icon;
                 return <button key={view} type="button" aria-current={active === view ? "page" : undefined} onClick={() => go(view)}>
                   <span aria-hidden="true">{icon}</span>{label}

@@ -201,9 +201,7 @@ async def main() -> None:
 
     if frozen:
         threading.Thread(target=watch_parent, daemon=True).start()
-    for identity, record in host.records.items():
-        if record["status"] == "RUNNING":
-            host.activate(identity)
+    host.activate()
     tasks: set[asyncio.Task[Any]] = {
         asyncio.create_task(server.serve()),
         asyncio.create_task(host_presence_loop(host)),
@@ -244,7 +242,11 @@ def _run_with_reload() -> None:
 
 
 if __name__ == "__main__":
-    if "--reload" in sys.argv:
+    if "--sandbox-worker" in sys.argv:
+        from nyx.sandbox import run_worker
+
+        asyncio.run(run_worker())
+    elif "--reload" in sys.argv:
         _run_with_reload()
     else:
         try:

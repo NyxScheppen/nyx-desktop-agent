@@ -7,6 +7,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+from contextlib import ExitStack
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -32,6 +33,7 @@ CONTINUITY = runpy.run_path(
     str(Path(__file__).with_name("nyx-p5-companion-continuity-e2e.py"))
 )
 SUPPORT = CONTINUITY["support"]
+SANDBOX = runpy.run_path(str(Path(__file__).with_name("nyx-p5-sandbox-e2e.py")))
 
 
 def free_port() -> int:
@@ -43,30 +45,60 @@ def free_port() -> int:
 async def simulate(page: Page, url: str, *, mobile: bool) -> None:
     await page.goto(url + ("/mobile" if mobile else "/"), wait_until="commit")
     if mobile:
-        await page.get_by_role("button", name="打开侧栏").click()
-        await page.get_by_role("dialog").get_by_role("button", name="陪伴模拟").click()
+        await open_mobile_view(page, "评测")
     else:
-        await page.get_by_role("button", name="陪伴模拟", exact=True).click()
-    simulation = page.locator("article.companion-simulation")
-    await simulation.get_by_role("heading", name="第一次约定").wait_for()
-    await simulation.get_by_role("button", name="下一步").click()
-    await simulation.get_by_role("heading", name="想起并更正").wait_for()
-    await simulation.get_by_role("button", name="回滚与分支", exact=False).click()
-    await simulation.get_by_text("主线最喜欢喝茶").wait_for()
-    await simulation.get_by_role("button", name="回滚分支").click()
-    await simulation.get_by_text("分支最喜欢喝可可").wait_for()
-    await simulation.get_by_text("保留的对话", exact=True).click()
-    retained = simulation.locator("details")
-    await retained.get_by_text("咖啡。", exact=True).wait_for()
-    assert await retained.get_by_text("茶叶风铃", exact=False).count() == 0
-    await simulation.get_by_role("button", name="重新回放").click()
-    await simulation.get_by_role("heading", name="第一次约定").wait_for()
+        await page.get_by_role("button", name="评测", exact=True).click()
+    advance = page.get_by_role("button", name="推进 1 小时")
+    await advance.wait_for()
+    clock = page.get_by_label("沙箱时钟（北京时间）")
+    await page.wait_for_function(
+        """() => document.querySelector('.sandbox-clock time')?.textContent.includes('第')
+            || document.querySelector('.sandbox-feedback .error-text')""",
+        timeout=120_000,
+    )
+    before = await clock.text_content()
+    assert before and "第" in before, await page.locator(".sandbox-feedback").inner_text()
+    await advance.click()
+    await page.wait_for_function(
+        "(before) => document.querySelector('.sandbox-clock time').textContent !== before",
+        arg=before,
+        timeout=60_000,
+    )
+    toggle = page.get_by_role("button", name="尼克斯的状态")
+    if mobile:
+        assert await toggle.get_attribute("aria-expanded") == "false"
+        await toggle.click()
+    await page.get_by_role("tab", name="欲望").click()
+    await page.get_by_role("tabpanel", name="欲望").wait_for()
+    await toggle.click()
+    assert not await page.get_by_role("tab", name="欲望").is_visible()
+    await toggle.click()
+    assert await page.get_by_role("tab", name="欲望").get_attribute("aria-selected") == "true"
+    message = f"沙箱测试消息 {mobile}"
+    await page.get_by_role("textbox", name="和沙箱里的尼克斯聊聊…").fill(message)
+    await page.get_by_role("region", name="陪伴沙箱").get_by_role("button", name="发送").click()
+    await page.get_by_text(message, exact=True).wait_for(timeout=60_000)
+    await page.get_by_text(SANDBOX["REPLY"], exact=True).last.wait_for(timeout=60_000)
+    await page.get_by_role("tab", name="评估", exact=True).click()
+    await page.get_by_text("总 token", exact=True).wait_for()
+    await page.get_by_role("tab", name="陪伴沙箱", exact=True).click()
+    await page.get_by_text(message, exact=True).wait_for()
 
 
 async def open_mobile_view(page: Page, name: str) -> None:
     await page.get_by_role("button", name="打开侧栏").click()
     drawer = page.get_by_role("dialog")
     await drawer.get_by_role("button", name=name, exact=True).click()
+
+
+async def singleton_settings(desktop: Page, mobile: Page) -> None:
+    await desktop.get_by_role("button", name="设置", exact=True).click()
+    await open_mobile_view(mobile, "设置")
+    for page in (desktop, mobile):
+        await page.get_by_role("article", name="Nyx 的初始角色卡").wait_for()
+        assert await page.get_by_role("combobox", name="当前角色").count() == 0
+        assert await page.get_by_role("button", name="新建角色").count() == 0
+        assert await page.get_by_role("button", name="导入角色卡").count() == 0
 
 
 async def branch_chat(
@@ -76,9 +108,10 @@ async def branch_chat(
         await open_mobile_view(page, policy("frontend", "copy.Mobile.chat", str))
     else:
         await page.get_by_role("button", name="聊天", exact=True).click()
-    await page.get_by_role("button", name="对话分支", exact=True).click()
-    pane = page.get_by_role("region", name="对话分支")
+    pane = page.locator(".nyx-mobile__chat" if mobile else ".conversation-column")
     timeline = pane.get_by_role("combobox", name="对话分支")
+    await pane.locator(".chat-input__tools").get_by_role("combobox", name="讨论模式").wait_for()
+    await timeline.wait_for()
     await pane.get_by_text("茶叶风铃", exact=False).wait_for()
     if existing is not None:
         await timeline.select_option(existing)
@@ -86,25 +119,65 @@ async def branch_chat(
         assert await pane.get_by_text("茶叶风铃", exact=False).count() == 0
         await timeline.select_option("")
     await pane.get_by_text("茶叶风铃", exact=False).wait_for()
-    await pane.locator("article").filter(has_text="白鹭书店").get_by_role(
-        "button", name="回滚到这一轮并分支",
-    ).click()
+    await pane.get_by_role("button", name="从此处分支").first.click()
+    dialog = page.get_by_role("dialog", name="给新分支命名")
+    name = "手机共读" if mobile else "桌面共读"
+    await dialog.get_by_role("textbox", name="分支名称").fill(name)
+    await dialog.get_by_role("button", name="创建并切换分支").click()
     await pane.get_by_role("textbox", name="在这条分支继续聊").fill(CONTINUITY["QUERY"])
     await pane.get_by_role("button", name="发送", exact=True).click()
     await pane.get_by_text("咖啡", exact=True).wait_for()
     assert await pane.get_by_text("茶叶风铃", exact=False).count() == 0
     branch = await timeline.input_value()
     assert branch and branch != existing
+    assert await timeline.locator("option:checked").text_content() == name
+    await annotate_speech(page, pane)
     await timeline.select_option("")
     await pane.get_by_text("茶叶风铃", exact=False).wait_for()
-    await page.get_by_role("button", name="返回聊天", exact=True).click()
-    await page.locator(".chat-input__field").wait_for()
+    assert await pane.get_by_text("这是一条分支批注。", exact=True).count() == 0
+    await timeline.select_option(branch)
+    await pane.get_by_text("这是一条分支批注。", exact=True).wait_for()
+    await timeline.select_option("")
+
+    await pane.get_by_role("button", name="修改我的消息").first.click()
+    edit = page.get_by_role("dialog", name="修改这轮消息")
+    revised = "这次改到周六共读。"
+    await edit.get_by_role("textbox", name="修改我的消息").fill(revised)
+    await edit.get_by_role("button", name="修改并发送到新分支").click()
+    await pane.get_by_text(revised, exact=True).wait_for()
+    assert await pane.get_by_text("茶叶风铃", exact=False).count() == 0
+    await timeline.select_option("")
+    await pane.get_by_text("茶叶风铃", exact=False).wait_for()
     return branch
 
 
+async def annotate_speech(page: Page, pane: Locator) -> None:
+    await page.context.grant_permissions(["clipboard-read", "clipboard-write"])
+    speech = pane.locator("[data-speak-id]").filter(has_text="咖啡").last
+    await speech.click()
+    menu = pane.get_by_role("group", name="选中文字的操作")
+    editor = pane.get_by_role("textbox", name="对回复的批注")
+    assert await menu.count() == 0 and await editor.count() == 0
+    select = """(node) => {
+        const selection = window.getSelection();
+        selection.setBaseAndExtent(node.firstChild, 0, node.firstChild, 1);
+    }"""
+    await speech.evaluate(select)
+    await menu.get_by_role("button", name="复制", exact=True).click()
+    assert await page.evaluate("navigator.clipboard.readText()") == "咖"
+    await speech.evaluate(select)
+    await menu.get_by_role("button", name="批注", exact=True).click()
+    await pane.locator(".chat-input__annotation blockquote").get_by_text("咖", exact=True).wait_for()
+    await editor.fill("这是一条分支批注。")
+    await pane.get_by_role("button", name="发送批注").click()
+    await pane.get_by_text("这是一条分支批注。", exact=True).wait_for()
+
+
 async def test_results(desktop: Page, mobile: Page, path: Path) -> None:
-    await desktop.get_by_role("button", name="测试结果", exact=True).click()
-    await open_mobile_view(mobile, "测试结果")
+    await desktop.get_by_role("button", name="评测", exact=True).click()
+    await open_mobile_view(mobile, "评测")
+    for page in (desktop, mobile):
+        await page.get_by_role("tab", name="测试结果").click()
     for page in (desktop, mobile):
         await page.get_by_text("当前宿主还没有可查看的验收报告。").wait_for()
 
@@ -271,6 +344,8 @@ async def personal_plans(desktop: Page, mobile: Page, app, model) -> None:
     await mobile_view(mobile_chat)
     message = "准备作品集的时候，我可以先歇一下吗？"
     chat = mobile.locator(".chat-input__field")
+    replies = mobile.get_by_text("统一回复，保留已确认的工具执行事实。", exact=True)
+    before_reply = await replies.count()
     await chat.fill(message)
     await chat.press("Enter")
 
@@ -284,9 +359,7 @@ async def personal_plans(desktop: Page, mobile: Page, app, model) -> None:
     assert start.isoformat(timespec="minutes") in prompt
     assert end.isoformat(timespec="minutes") in prompt
     assert prompt.index(f'"title": "{title}"') < prompt.index('"title": "准备作品集"')
-    await mobile.get_by_text(
-        "统一回复，保留已确认的工具执行事实。", exact=True,
-    ).last.wait_for()
+    await replies.nth(before_reply).wait_for()
 
     await chat.fill("全部的日程吧。")
     await chat.press("Enter")
@@ -330,11 +403,13 @@ async def main() -> None:
     with (
         tempfile.TemporaryDirectory(prefix="nyx-browser-") as directory,
         patch("nyx.api.routes.policy", local_ports),
+        ExitStack() as stack,
     ):
         model = CONTINUITY["Model"](None)
         async with SUPPORT["fixture"](
             Path(directory), model, fast=True, port=backend_port,
         ) as (app, client, _):
+            stack.enter_context(SANDBOX["configured_model"](app.host))
             client.headers["Host"] = f"127.0.0.1:{backend_port}"
             async with SUPPORT["stream"](client) as queue:
                 for key in ("INITIAL", "CORRECTION"):
@@ -384,6 +459,7 @@ async def main() -> None:
                             desktop, mobile, Path(directory) / REPORT_PATH,
                         )
                         await personal_plans(desktop, mobile, app, model)
+                        await singleton_settings(desktop, mobile)
                     finally:
                         await browser.close()
             finally:
@@ -393,7 +469,7 @@ async def main() -> None:
                 except subprocess.TimeoutExpired:
                     preview.kill()
                     preview.wait()
-    print("PASS: desktop/mobile reply decisions, branch chat, results, simulation and plans")
+    print("PASS: desktop/mobile reply decisions, branch chat, results, simulation, plans and Nyx settings")
 
 
 if __name__ == "__main__":

@@ -108,19 +108,9 @@
           "view": "behavior"
         },
         {
-          "label": "评估",
+          "label": "评测",
           "icon": "⌁",
           "view": "eval"
-        },
-        {
-          "label": "陪伴模拟",
-          "icon": "▷",
-          "view": "simulation"
-        },
-        {
-          "label": "测试结果",
-          "icon": "✓",
-          "view": "test-results"
         },
         {
           "label": "历史",
@@ -264,7 +254,7 @@
       "question_changed": "这条共读提问已更新，请查看最新状态后再发送。"
     },
     "characterScope": {
-      "text": "角色正在切换"
+      "text": "连接正在恢复"
     },
     "client": {
       "text": "待回复快照格式非法"
@@ -285,9 +275,8 @@
       "aria_label_2": "对话",
       "aria_label_3": "阅读区",
       "aria_label_4": "页面内容",
-      "text_5": "正在切换角色…",
       "text_6": "等待角色启动…",
-      "button_2": "角色管理与设置"
+      "button_2": "设置"
     },
     "ChatInput": {
       "span": "讨论模式",
@@ -304,7 +293,10 @@
     "MessageBubble": {
       "span": "欲望搭话",
       "span_2": "提问",
-      "text": "选择片段或点击全文来批注",
+      "selection_actions": "选中文字的操作",
+      "annotate": "批注",
+      "copy": "复制",
+      "copy_error": "复制失败，可使用系统的复制操作。",
       "text_2": "反馈已记录",
       "text_3": "反馈持久化待确认",
       "p": "原文：「",
@@ -489,9 +481,6 @@
     },
     "time": {
       "text": "时间未知"
-    },
-    "characterStore": {
-      "text": "至少保留一个可运行的当前角色"
     },
     "chatStore": {
       "text": "消息处理失败",

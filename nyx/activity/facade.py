@@ -309,6 +309,9 @@ class ActivityFacade:
     async def get_schedule(self) -> list[Activity]:
         return await self._store.list_schedule(_day_start(time.time()))
 
+    async def get_recent(self, limit: int) -> list[Activity]:
+        return await self._store.list_recent(limit)
+
     async def get_results(
         self,
         limit: int = policy("activity", "facade.parameters.get_results_limit", int),

@@ -101,6 +101,7 @@ export type TextEvent<T extends TextEventType> = SseBase & {
   kind?: "chat_ask" | "reading_question" | "initiate_chat" | "scheduled";
   book_id?: string;
   schedule_id?: string;
+  plan_id?: string;
   attempt_id?: string;
   expires_at?: number;
   reply_complete?: true;
@@ -329,6 +330,7 @@ export function parseSseEvent(type: string, data: unknown): SseEvent | null {
           content: data.content,
           ...(typeof data.book_id === "string" ? { book_id: data.book_id } : {}),
           ...(typeof data.schedule_id === "string" ? { schedule_id: data.schedule_id } : {}),
+          ...(typeof data.plan_id === "string" ? { plan_id: data.plan_id } : {}),
           ...(typeof data.attempt_id === "string" ? { attempt_id: data.attempt_id } : {}),
           ...(isFiniteNumber(data.expires_at) ? { expires_at: data.expires_at } : {}),
           ...(data.reply_complete === true ? {

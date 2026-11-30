@@ -1,0 +1,58 @@
+{
+  "messages": {
+    "initial": { "speaker": "user", "text": "我喜欢喝咖啡。我们约好在白鹭书店碰面。请在三天后提醒我带书。" },
+    "detail": { "speaker": "user", "text": "补充一下，白鹭书店是我们一起读书的地方。" },
+    "promise": { "speaker": "nyx", "text": "好，白鹭书店见。三天后我提醒你带书。" },
+    "query": { "speaker": "user", "text": "我现在最喜欢喝的饮品是什么？请只回答一种。" },
+    "coffee": { "speaker": "nyx", "text": "咖啡。" },
+    "correction": { "speaker": "user", "text": "我现在最喜欢喝茶了，之前喜欢喝的是咖啡。更正口令：茶叶风铃。" },
+    "changed": { "speaker": "nyx", "text": "记住了，你现在最喜欢喝茶。" },
+    "reminder": { "speaker": "nyx", "text": "到我们约好的时间了，记得带书。" },
+    "return": { "speaker": "user", "text": "刚回来，陪我聊一会儿吧。" },
+    "welcome": { "speaker": "nyx", "text": "好啊。今天想接着聊白鹭书店，还是先说说你刚才在忙什么？" },
+    "tea": { "speaker": "nyx", "text": "茶。" },
+    "child": { "speaker": "user", "text": "这条时间线里，我现在最喜欢喝可可。更正口令：可可风铃。" },
+    "acknowledge": { "speaker": "nyx", "text": "记住了，这条时间线里你最喜欢喝可可。" },
+    "cocoa": { "speaker": "nyx", "text": "可可。" }
+  },
+  "stages": [
+    {
+      "day": 1, "title": "第一次约定", "messages": ["initial", "detail", "promise"],
+      "notes": ["两条用户输入合入同一个回合。", "记录咖啡偏好和白鹭书店的共读约定，安排带书提醒。"],
+      "memory": "最喜欢喝咖啡"
+    },
+    {
+      "day": 3, "title": "想起并更正", "messages": ["query", "coffee", "correction", "changed"],
+      "notes": ["先从旧对话想起咖啡。", "用户明确改喝茶，咖啡仍可作为过去的偏好追溯。"],
+      "memory": "现在喝茶，过去喝咖啡"
+    },
+    {
+      "day": 4, "title": "重启后兑现提醒", "messages": ["reminder"],
+      "notes": ["从同一份存档恢复记忆和约定。", "重复检查到期事项只产生一条带书提醒。"],
+      "memory": "现在喝茶，仍记得白鹭书店"
+    },
+    {
+      "day": 5, "title": "等对话聊完", "messages": ["return", "welcome"],
+      "notes": ["这轮回复在途时，自主跟进到期。", "跟进保留为待处理，当前回复继续完成。"],
+      "memory": "现在喝茶，自主跟进等待中"
+    },
+    {
+      "day": 6, "title": "回顾共同经历", "messages": [],
+      "notes": ["反思回顾近期交流和已记录的更正。", "保存这次反思，内在文档采用空修订。"],
+      "memory": "现在喝茶，内在文档版本不变"
+    },
+    {
+      "day": 7, "title": "回滚与分支", "messages": ["query", "tea"],
+      "notes": ["主线保有第三天的更正。", "切到回滚分支，对比同一个问题在另一条时间线的回答。"],
+      "memory": "主线最喜欢喝茶"
+    }
+  ],
+  "branch": {
+    "atDay": 7,
+    "cutDay": 3,
+    "cutAfter": "coffee",
+    "messages": ["query", "coffee", "child", "acknowledge", "query", "cocoa"],
+    "notes": ["保留第三天第一次回答咖啡及之前的回合。", "用户在分支更新为可可，主线仍保有自己的茶偏好。"],
+    "memory": "分支最喜欢喝可可"
+  }
+}

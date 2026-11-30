@@ -111,9 +111,9 @@ export default function MobileShell({ style, messages, now, renderPanel }: {
     : route.view === "settings" ? settings
     : entries.find((entry) => entry.view === route.view)?.label;
   const sections = [
-    { name: copy.daily, views: ["chat", "library", "activity", "memory"] },
+    { name: copy.daily, views: ["chat", "library", "plans", "activity", "memory"] },
     { name: role?.name ?? copy.character, views: ["inner", "desire", "creation"] },
-    { name: copy.management, views: ["behavior", "eval", "settings"] },
+    { name: copy.management, views: ["behavior", "eval", "simulation", "settings"] },
   ];
   const active = route.view === "reader" ? "library" : route.view;
   const reading = route.view === "reader" && !bookError && bookId === target;

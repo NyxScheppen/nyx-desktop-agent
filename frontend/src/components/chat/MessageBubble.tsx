@@ -87,7 +87,11 @@ export default function MessageBubble({ message, ready, onTyped, onOpenBook }: M
       className={`message-bubble message-bubble--${role} message-bubble--${kind}`}
       onClick={canSelectInteraction ? () => selectQuestion(message.attempt_id ?? null) : undefined}
     >
-      {kind === "initiate_chat" && <span className="message-bubble__badge">{message.scheduled ? frontendPolicy.initiative.scheduled : frontendPolicy.copy.MessageBubble.span}</span>}
+      {kind === "initiate_chat" && <span className="message-bubble__badge">{
+        message.planNudge ? frontendPolicy.copy.PersonalPlans.nudge_badge
+          : message.scheduled ? frontendPolicy.initiative.scheduled
+          : frontendPolicy.copy.MessageBubble.span
+      }</span>}
       {kind === "reading_question" && <span className="message-bubble__badge">{frontendPolicy.copy.MessageBubble.span_2}</span>}
       <span
         ref={contentRef}

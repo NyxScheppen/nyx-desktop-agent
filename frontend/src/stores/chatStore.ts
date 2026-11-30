@@ -35,6 +35,7 @@ export type ChatMessage = {
   annotation?: ReplyAnnotation;
   bookId?: string;
   scheduled?: boolean;
+  planNudge?: boolean;
   correlation_id: string;
   timestamp: number;
   preloaded?: boolean; // 历史回填消息：渲染时不逐字
@@ -182,6 +183,7 @@ function toChatMessage(e: BackendEvent): ChatMessage | null {
   if (e.type === "initiate_chat") {
     if (typeof e.content.book_id === "string") msg.bookId = e.content.book_id;
     msg.scheduled = typeof e.content.schedule_id === "string";
+    if (typeof e.content.plan_id === "string") msg.planNudge = true;
   }
   if (isQuestion) {
     if (typeof e.content.book_id === "string") msg.bookId = e.content.book_id;
@@ -284,6 +286,7 @@ export const useChatStore = create<ChatState>((set, get) => {
     if (e.event === "initiate_chat") {
       msg.bookId = e.book_id;
       msg.scheduled = e.schedule_id !== undefined;
+      if (e.plan_id !== undefined) msg.planNudge = true;
     }
     if ("attempt_id" in e && typeof e.attempt_id === "string") {
       msg.attempt_id = e.attempt_id;

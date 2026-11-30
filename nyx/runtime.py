@@ -200,6 +200,17 @@ async def on_scheduled_interaction_check(app: Any, event: Event) -> None:
     if isinstance(service, Initiative):
         async with service.expression_lock:
             await _process_scheduled(app, service)
+            await _check_plan_nudge(app, service)
+
+
+async def _check_plan_nudge(app: Any, service: Initiative) -> bool:
+    if not app.can_initiate():
+        return False
+    now = time.time()
+    nudge = await service.plans.next_nudge(now)
+    if nudge is None:
+        return False
+    return bool(await app.expression.send_plan_nudge(nudge))
 
 
 async def _process_scheduled(app: Any, service: Initiative) -> None:
@@ -342,7 +353,8 @@ async def check_initiate_chat(app: Any) -> None:
         async with service.expression_lock:
             if await service.due(time.time()):
                 await _process_scheduled(app, service)
-            await _check_desire_chat(app, service)
+            if not await _check_plan_nudge(app, service):
+                await _check_desire_chat(app, service)
     else:
         await _check_desire_chat(app, None)
 
@@ -538,7 +550,10 @@ async def tick_loop(
         if (
             isinstance(service, Initiative)
             and not service.expression_lock.locked()
-            and await service.due(now)
+            and (
+                await service.due(now)
+                or (app.can_initiate() and await service.plans.next_nudge(now))
+            )
         ):
             await publish_tick(TickType.SCHEDULED_INTERACTION_CHECK)
         if now - last_block >= grid:

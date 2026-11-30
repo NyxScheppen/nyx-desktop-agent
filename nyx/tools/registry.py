@@ -24,6 +24,7 @@ def is_read_only_call(name: str, args: dict[str, Any]) -> bool:
         "memory_recall",
         "knowledge_search",
         "list_interactions",
+        "list_calendar_events",
     ) or (name == "file_io" and args.get("action") in ("read", "list"))
 
 

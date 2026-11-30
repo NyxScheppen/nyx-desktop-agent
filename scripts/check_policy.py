@@ -26,6 +26,7 @@ STRUCTURAL_NAMES = frozenset(
         "_PRESENCE_FIELDS",
         "_ASSET_KEYS",
         "_RESTORABLE_HISTORY_EVENTS",
+        "PLAN_NUDGE_ORIGIN",  # Persisted event source and correlation ID prefix.
         "_SOURCE_TOPIC_PREFIXES",
         "_SOURCE_CONTENT_CATEGORIES",
     }

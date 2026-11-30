@@ -12,6 +12,7 @@ import random
 import time
 from collections import OrderedDict, deque
 from collections.abc import Awaitable, Callable, Mapping
+from contextlib import nullcontext
 from dataclasses import asdict
 from typing import Any, Literal, cast
 from uuid import uuid4
@@ -34,6 +35,12 @@ from nyx.enums import (
 from nyx.eval.evaluator import Evaluator
 from nyx.events.bus import EventBus
 from nyx.events.event import internal_text_event
+from nyx.expression.branches import (
+    BranchEvidence,
+    BranchInput,
+    BranchTurn,
+    project_branch_facts,
+)
 from nyx.expression.classifier import (
     classify_user_intent,
     derive_request_text,
@@ -70,6 +77,7 @@ from nyx.inner_life.facade import InnerLifeFacade
 from nyx.llm.client import InitiationSkipped, LlmClient
 from nyx.memory.facade import MemoryFacade
 from nyx.memory.retrieval import EmbedFn, cosine
+from nyx.planning import PLAN_NUDGE_ORIGIN, PlanNudge
 from nyx.policy import policy
 from nyx.tools.registry import ToolRegistry
 from nyx.types import (
@@ -79,6 +87,7 @@ from nyx.types import (
     Event,
     ExpressionHistory,
     InteractionAttempt,
+    LlmMessage,
     LLMOutput,
     Message,
     ReplyAnnotation,
@@ -403,7 +412,8 @@ class ExpressionFacade:
             inputs.append(event)
         database = getattr(self._bus, "_db", None)
         if database is not None:
-            async with database.transaction():
+            guard = nullcontext() if database.in_transaction else database.transaction()
+            async with guard:
                 cursor = await database.conn.execute(
                     "SELECT id FROM event_log WHERE id IN ("
                     + ",".join("?" for _ in inputs)
@@ -417,6 +427,32 @@ class ExpressionFacade:
                         )
                     )
         return inputs
+
+    async def read_branch_terminal(self, identity: str, position: int) -> BranchTurn:
+        event = await self._bus.get_event(identity)
+        if event is None or event.type not in (EventType.SPEAK, EventType.ASK):
+            raise KeyError(identity)
+        inputs = await self._covered_reply_inputs(event)
+        return BranchTurn(
+            identity, position, event.timestamp,
+            [BranchInput(item.id, item.content["message"]) for item in inputs],
+            await self._delivered_reply_text(event),
+        )
+
+    async def generate_branch_reply(
+        self, messages: list[LlmMessage], evidence: list[BranchEvidence], identity: str,
+    ) -> str:
+        guidance = policy("expression", "conversation_branches.prompt", str)
+        system = LlmMessage(role="system", content=f"{self._canon}\n\n{guidance}")
+        facts = await project_branch_facts(
+            self._llm, messages[-1]["content"], evidence, identity,
+        )
+        context = [system] if facts is None else [system, facts]
+        output = await self._llm.complete(
+            [*context, *messages], module="expression",
+            output_type="branch_reply", correlation_id=identity,
+        )
+        return output.content
 
     async def _finalize_user_reply(
         self,
@@ -713,6 +749,7 @@ class ExpressionFacade:
         scheduled: ScheduledInteraction | None = None,
         topic: Topic | None = None,
         enhanced: bool = False,
+        plan_nudge: PlanNudge | None = None,
     ) -> None:
         """Commit one interaction attempt and all durable events atomically."""
         requires_initiative = scheduled is None or scheduled.origin == "autonomous"
@@ -762,6 +799,19 @@ class ExpressionFacade:
                     await self._check_initiative_commit(
                         service, attempt, scheduled, topic, enhanced
                     )
+                if service is not None and plan_nudge is not None:
+                    now = time.time()
+                    latest = await service.latest_proactive_at()
+                    if (
+                        not self._llm.can_initiate()
+                        or (
+                            latest is not None
+                            and now - latest < (await service.cooldown()) * 60
+                        )
+                        or not await service.plans.lock_nudge(plan_nudge, now)
+                    ):
+                        raise InitiationSkipped
+                    events[0].timestamp = now
                 if attempt is not None:
                     await self._interaction_store.create(attempt)
                 if answered_attempt is not None and not (
@@ -782,6 +832,8 @@ class ExpressionFacade:
                     finally:
                         appended_count += self._bus.persisted_count - persisted_before
                 if service is not None:
+                    if plan_nudge is not None:
+                        await service.plans.record_nudge(plan_nudge, events[0].id)
                     if scheduled is not None and not await service.finish(
                         scheduled, "sent", time.time(), events[0].id
                     ):
@@ -1082,9 +1134,14 @@ class ExpressionFacade:
         """Return the latest durable proactive-chat commitment time."""
         if self._interaction_store is None:
             return None
-        return await self._interaction_store.latest_created_at(
+        latest = await self._interaction_store.latest_created_at(
             InteractionKind.INITIATE_CHAT
         )
+        if self._initiative is not None:
+            nudge_at = await self._initiative.latest_proactive_at(plans_only=True)
+            if nudge_at is not None and (latest is None or nudge_at > latest):
+                latest = nudge_at
+        return latest
 
     async def expression_history(
         self,
@@ -1317,6 +1374,10 @@ class ExpressionFacade:
             temporal_context = await self._temporal_context(
                 now, correlation_id, claimed_return
             )
+            if self._initiative is not None:
+                temporal_context += "\n\n" + await self._initiative.plans.context(
+                    msg, now
+                )
             if quoted_initiative is not None and quoted_initiative.kind in (
                 InteractionKind.INITIATE_CHAT,
                 InteractionKind.SCHEDULED,
@@ -1796,6 +1857,20 @@ class ExpressionFacade:
         except BaseException:
             self._release_return_claim(claimed_return)
             raise
+
+    async def send_plan_nudge(self, nudge: PlanNudge) -> bool:
+        if self._initiative is None or self._interaction_store is None:
+            raise RuntimeError("Plan nudges require durable expression storage")
+        body = nudge.text()
+        correlation_id = f"{PLAN_NUDGE_ORIGIN}:{uuid4()}"
+        event = internal_text_event(EventType.INITIATE_CHAT, body, correlation_id)
+        event.content.update(initiative_origin=PLAN_NUDGE_ORIGIN, plan_id=nudge.plan.id)
+        try:
+            await self._commit_attempt_events(None, [event], plan_nudge=nudge)
+        except InitiationSkipped:
+            return False
+        self.record_proactive_turn(body, event=event)
+        return True
 
     def record_proactive_turn(self, text: str, *, event: Event | None = None) -> None:
         """把 Nyx 主动产出（读书提问/联想）追加进会话历史，供后续 reply() 引用。"""

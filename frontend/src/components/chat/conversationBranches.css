@@ -1,0 +1,44 @@
+.conversation-branches {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: 0.75rem;
+  min-height: 0;
+  padding: 0.75rem;
+}
+
+.conversation-branches__navigation,
+.conversation-branches__composer {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+}
+
+.conversation-branches__navigation select,
+.conversation-branches__composer textarea {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.conversation-branches__history {
+  flex: 1 1 auto;
+  overflow: auto;
+}
+
+.conversation-branches__turn {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0.35rem;
+  padding: 0.5rem 0;
+}
+
+.conversation-branches__turn .message-bubble--user {
+  align-self: flex-end;
+}
+
+.conversation-branches__turn p {
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}

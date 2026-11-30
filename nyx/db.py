@@ -1653,6 +1653,35 @@ _MIGRATIONS: list[tuple[int, list[str]]] = [
             "skip_if_read_today INTEGER NOT NULL DEFAULT 0",
         ],
     ),
+    (
+        62,
+        [
+            "CREATE TABLE conversation_branch (id TEXT PRIMARY KEY, "
+            "parent_id TEXT REFERENCES conversation_branch(id), "
+            "cut_turn_id TEXT NOT NULL, head_turn_id TEXT NOT NULL, "
+            "created_at DOUBLE PRECISION NOT NULL)",
+            "CREATE TABLE conversation_branch_turn (branch_id TEXT NOT NULL "
+            "REFERENCES conversation_branch(id) ON DELETE CASCADE, "
+            "position INTEGER NOT NULL, turn_id TEXT NOT NULL, "
+            "timestamp DOUBLE PRECISION NOT NULL, inputs TEXT NOT NULL, "
+            "reply TEXT NOT NULL, previous_turn_id TEXT, "
+            "PRIMARY KEY (branch_id, position), UNIQUE (branch_id, turn_id))",
+        ],
+    ),
+    (
+        63,
+        [
+            "CREATE TABLE personal_plan (id TEXT PRIMARY KEY, kind TEXT NOT NULL, "
+            "title TEXT NOT NULL, start_at DOUBLE PRECISION, end_at DOUBLE PRECISION, "
+            "checkpoint_at DOUBLE PRECISION, progress TEXT NOT NULL, "
+            "progress_at DOUBLE PRECISION NOT NULL, remind INTEGER NOT NULL, "
+            "completed INTEGER NOT NULL, version INTEGER NOT NULL)",
+            "CREATE TABLE personal_plan_nudge (plan_id TEXT NOT NULL "
+            "REFERENCES personal_plan(id) ON DELETE CASCADE, reason TEXT NOT NULL, "
+            "anchor_at DOUBLE PRECISION NOT NULL, event_id TEXT NOT NULL "
+            "REFERENCES event_log(id), PRIMARY KEY (plan_id, reason, anchor_at))",
+        ],
+    ),
 ]
 
 

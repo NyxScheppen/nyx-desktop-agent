@@ -88,6 +88,11 @@
           "view": "tasks"
         },
         {
+          "label": "日程与计划",
+          "icon": "▦",
+          "view": "plans"
+        },
+        {
           "label": "创作",
           "icon": "✎",
           "view": "creation"
@@ -106,6 +111,11 @@
           "label": "评估",
           "icon": "⌁",
           "view": "eval"
+        },
+        {
+          "label": "陪伴模拟",
+          "icon": "▷",
+          "view": "simulation"
         },
         {
           "label": "历史",
@@ -175,6 +185,40 @@
     "error": "无法保存或读取主动搭话设置"
   },
   "copy": {
+    "PersonalPlans": {
+      "events": "日程",
+      "goals": "目标",
+      "add_event": "新增日程",
+      "add_goal": "新增目标",
+      "event_title": "事项",
+      "goal_title": "目标名称",
+      "event_start": "开始时间",
+      "event_end": "结束时间",
+      "timezone": "时间均为北京时间",
+      "event_nudge": "开始后还没完成时提醒我",
+      "short_goal": "短期目标",
+      "long_goal": "长期目标",
+      "goal_period": "目标周期",
+      "checkpoint": "下次检查时间（可选）",
+      "progress": "最新进展",
+      "progress_updated": "进展更新于",
+      "completed": "已完成",
+      "mark_complete": "标记完成",
+      "reopen": "恢复进行",
+      "edit": "编辑",
+      "save": "保存",
+      "cancel": "取消",
+      "remove": "删除",
+      "confirm_remove": "删除这条记录？",
+      "loading": "正在读取日程与计划…",
+      "load_error": "暂时无法读取日程与计划。",
+      "save_error": "保存失败，请稍后重试。",
+      "conflict": "这条记录已在其他地方更新或删除。列表已刷新，请核对后再操作。",
+      "retry": "重试",
+      "no_events": "还没有日程。",
+      "no_goals": "还没有目标。",
+      "nudge_badge": "计划催促"
+    },
     "MobileSchedules": {
       "title": "共读约定",
       "empty": "你可以在对话里和尼克斯约定共读时间。",
@@ -370,6 +414,24 @@
       "button_5": "上一页",
       "button_6": "下一页"
     },
+    "CompanionSimulation": {
+      "title": "陪伴模拟",
+      "description": "跟着七个虚拟日，看看 Nyx 如何记住约定、接受更正，以及从旧回合继续聊。",
+      "timeline": "场景时间线",
+      "conversation": "对话回放",
+      "state": "当前记忆",
+      "details": "这一步发生了什么",
+      "main": "主线",
+      "branch": "回滚分支",
+      "history": "保留的对话",
+      "afterFork": "分支里的新对话",
+      "noMessages": "这一步只有后台反思记录。",
+      "user": "你",
+      "character": "Nyx",
+      "previous": "上一步",
+      "next": "下一步",
+      "restart": "重新回放"
+    },
     "RightDock": {
       "aria_label": "设置",
       "aria_label_2": "收回桌宠"
@@ -446,6 +508,9 @@
     "layout_style": "folio"
   },
   "templates": {
+    "CompanionSimulation": {
+      "day": "第 {p0} 天"
+    },
     "ChatInput": {
       "text": "对 {p0} 说…"
     },

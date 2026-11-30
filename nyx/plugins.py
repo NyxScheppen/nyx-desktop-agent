@@ -56,6 +56,7 @@ from nyx.runtime import (
     on_user_message,
 )
 from nyx.tools.activity_tasks import build_activity_task_tools
+from nyx.tools.calendar import build_calendar_tools
 from nyx.tools.initiative import build_initiative_tools
 from nyx.tools.registry import ToolRegistry
 from nyx.tools.web_fetch import build_web_fetch_tool
@@ -525,6 +526,7 @@ async def _build_expression(ctx: PluginContext) -> Mapping[str, object]:
     )
     for tool in (
         *build_initiative_tools(initiative),
+        *build_calendar_tools(initiative),
         *cast(list[Tool], ctx.get("activity_tools")),
         *cast(list[Tool], ctx.get("memory_tools")),
     ):

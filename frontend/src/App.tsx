@@ -9,7 +9,9 @@ import CharacterCreator from "./components/layout/CharacterCreator";
 import { useEffect, useState, type CSSProperties } from "react";
 import { dispatchEvent, synchronizeAfterReplay } from "./api/dispatch";
 import ChatInput from "./components/chat/ChatInput";
+import ConversationBranches from "./components/chat/ConversationBranches";
 import MessageList from "./components/chat/MessageList";
+import expressionPolicy from "../../nyx/settings/expression.json";
 import PetShell from "./components/desktop/PetShell";
 import AnnounceLayer from "./components/AnnounceLayer";
 import InnerStatePanel from "./components/inner/InnerStatePanel";
@@ -18,8 +20,10 @@ import ActivityPanel from "./components/panels/ActivityPanel";
 import CreationPanel from "./components/panels/CreationPanel";
 import DesiresPanel from "./components/panels/DesiresPanel";
 import EvalPanel from "./components/panels/EvalPanel";
+import CompanionSimulation from "./components/panels/CompanionSimulation";
 import ExpressionHistoryPanel from "./components/panels/ExpressionHistoryPanel";
 import MemoryPanel from "./components/panels/MemoryPanel";
+import PersonalPlansPanel from "./components/panels/PersonalPlansPanel";
 import BookshelfView from "./components/reading/BookshelfView";
 import ReaderView from "./components/reading/ReaderView";
 import RightDock, { type View } from "./components/shell/RightDock";
@@ -114,6 +118,7 @@ function ConnectedApp({ mobile }: { mobile: boolean }) {
   );
   const [view, setView] = useState<View>("chat");
   const [readerOpen, setReaderOpen] = useState(false);
+  const [branchesOpen, setBranchesOpen] = useState(false);
   const bookId = useReaderStore((s) => s.bookId);
   const messages = useChatStore((s) => s.messages);
   const fontScale = useSettingsStore((s) => s.fontScale);
@@ -161,9 +166,11 @@ function ConnectedApp({ mobile }: { mobile: boolean }) {
     if (panel === "desire") return <DesiresPanel />;
     if (panel === "activity") return <ActivityPanel />;
     if (panel === "task-compose" || panel === "tasks") return <ActivityPanel view="tasks" />;
+    if (panel === "plans") return <PersonalPlansPanel key={generation} />;
     if (panel === "creation") return <CreationPanel />;
     if (panel === "memory") return <MemoryPanel />;
     if (panel === "eval") return <EvalPanel />;
+    if (panel === "simulation") return <CompanionSimulation />;
     if (panel === "behavior") return <BehaviorPanel />;
     if (panel === "history") return <ExpressionHistoryPanel />;
     if (panel === "settings") return <SettingsView deviceOnly={mobile} onCreateCharacter={mobile ? undefined : () => setView("character-create")} />;
@@ -205,6 +212,14 @@ function ConnectedApp({ mobile }: { mobile: boolean }) {
                     <button
                       type="button"
                       className="reader-toggle"
+                      aria-expanded={branchesOpen}
+                      onClick={() => setBranchesOpen((open) => !open)}
+                    >
+                      {expressionPolicy.conversation_branches.copy.title}
+                    </button>
+                    <button
+                      type="button"
+                      className="reader-toggle"
                       aria-expanded={readerOpen}
                       onClick={() => setReaderOpen((open) => !open)}
                     >
@@ -212,11 +227,15 @@ function ConnectedApp({ mobile }: { mobile: boolean }) {
                     </button>
                 </div>
                 <section className="conversation-column" aria-label={frontendPolicy.copy.App.aria_label_2}>
+                  {branchesOpen ? <ConversationBranches
+                    key={registry?.selection_revision}
+                  /> : <>
                   <MessageList messages={messages} now={now} onOpenBook={(id) => {
                     setReaderOpen(true);
                     void useReaderStore.getState().openBook(id);
                   }} />
                   <ChatInput />
+                  </>}
                 </section>
                 <section className="reader-drawer" aria-label={frontendPolicy.copy.App.aria_label_3}>
                   <div className="reader-drawer__body">

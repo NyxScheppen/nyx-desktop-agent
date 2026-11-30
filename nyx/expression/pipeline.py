@@ -7,6 +7,7 @@
 
 import json
 import logging
+import re
 import time
 from collections import deque
 from collections.abc import Awaitable, Callable
@@ -23,6 +24,7 @@ from nyx.enums import ContextMode, UserIntent
 from nyx.eval.evaluator import Evaluator
 from nyx.expression.classifier import (
     classify_channel,
+    has_calendar_intent,
     is_question,
 )
 from nyx.expression.prompt import (
@@ -339,6 +341,17 @@ def build_reply_graph(deps: ReplyDeps) -> CompiledStateGraph[ReplyState]:
             )
             return []
 
+    def calendar_followup(state: ReplyState) -> bool:
+        pattern = policy("initiative", "calendar_tools.followup", re.Pattern[str])
+        if not pattern.search(state["message"]):
+            return False
+        prior = next(
+            (item.content for item in reversed(state["context"])
+             if item.role == "user"),
+            "",
+        )
+        return has_calendar_intent(prior)
+
     async def classify(state: ReplyState) -> dict[str, Any]:
         saved = (
             await deps.checkpointer.aget_tuple(
@@ -349,7 +362,7 @@ def build_reply_graph(deps: ReplyDeps) -> CompiledStateGraph[ReplyState]:
             if deps.checkpointer is not None
             else None
         )
-        if saved is not None or _discussion(state):
+        if saved is not None or _discussion(state) or calendar_followup(state):
             mode = ContextMode.SLOW
         else:
             mode = classify_channel(
@@ -488,7 +501,9 @@ def build_reply_graph(deps: ReplyDeps) -> CompiledStateGraph[ReplyState]:
                             str,
                         )
                         + "\n"
-                        + policy("initiative", "prompts.reason", str),
+                        + policy("initiative", "prompts.reason", str)
+                        + "\n"
+                        + policy("initiative", "calendar_tools.reason", str),
                     },
                 ],
                 module="expression",
@@ -525,6 +540,10 @@ def build_reply_graph(deps: ReplyDeps) -> CompiledStateGraph[ReplyState]:
             )
             action = data["next_action"]
         except Exception:
+            if not _discussion(state) and (
+                has_calendar_intent(state["message"]) or calendar_followup(state)
+            ):
+                action = "tools"
             _LOGGER.exception(
                 policy("expression", "pipeline.copy.reason_step_text_3", str)
             )
@@ -595,6 +614,8 @@ def build_reply_graph(deps: ReplyDeps) -> CompiledStateGraph[ReplyState]:
                     start=policy("initiative", "topic.start_hour", int),
                     end=policy("initiative", "topic.end_hour", int),
                 )
+                + "\n"
+                + policy("initiative", "calendar_tools.instructions", str)
             ),
             "schemas": schemas,
         }

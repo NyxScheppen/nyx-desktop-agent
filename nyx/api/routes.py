@@ -12,8 +12,9 @@ import uuid
 from collections.abc import AsyncGenerator, Callable
 from dataclasses import asdict
 from pathlib import Path
-from typing import Any, Literal, cast
+from typing import Annotated, Any, Literal, cast
 from urllib.parse import urlsplit
+from uuid import UUID
 
 from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.exception_handlers import request_validation_exception_handler
@@ -31,8 +32,15 @@ from nyx.app_context import _App, _Host
 from nyx.character_cards import MAX_CARD_BYTES, build_package, load_card
 from nyx.enums import ActivityType, BoundaryResult, EventType, MemoryKind, MemoryType
 from nyx.events.bus import EventAdmissionError, ReplayComplete
+from nyx.expression.branches import (
+    BranchConflict,
+    Branches,
+    BranchTurn,
+    ConversationBranch,
+)
 from nyx.initiative import MAX_COOLDOWN, MIN_COOLDOWN
 from nyx.memory.facade import build_source_topic
+from nyx.planning import PlanConflict, PlanInput
 from nyx.policy import policy
 from nyx.reading.facade import (
     BookmarkNotFoundError,
@@ -172,6 +180,27 @@ class _ChatPayload(BaseModel):
 
 class _InitiativeSettingsPayload(BaseModel):
     cooldown_minutes: int = Field(strict=True, ge=MIN_COOLDOWN, le=MAX_COOLDOWN)
+
+
+class _BranchForkPayload(BaseModel):
+    request_id: UUID
+    parent_id: UUID | None = None
+    cut_turn_id: str = Field(min_length=1)
+
+
+class _BranchReplyPayload(BaseModel):
+    request_id: UUID
+    expected_head: str = Field(min_length=1)
+    message: str = Field(
+        min_length=1,
+        max_length=policy("expression", "limits.ChatPayload_message_max_length", int),
+        strict=True,
+    )
+
+    @field_validator("message")
+    @classmethod
+    def reject_blank_message(cls, value: str) -> str:
+        return _ChatPayload.reject_blank_message(value)
 
 
 class _ScheduledChangePayload(BaseModel):
@@ -359,6 +388,70 @@ def build_app(
 ) -> FastAPI:
     """Build the FastAPI application around an assembled app context."""
     fast = FastAPI(title="Nyx Agent")
+
+    def conversation_branches() -> Branches:
+        if app.database is None:
+            raise HTTPException(
+                503, policy("expression", "conversation_branches.copy.unavailable", str)
+            )
+        return Branches(
+            app.database,
+            app.expression.read_branch_terminal,
+            app.expression.generate_branch_reply,
+        )
+
+    @fast.get("/api/chat/branches")
+    async def api_chat_branches() -> list[ConversationBranch]:
+        return await conversation_branches().list_branches()
+
+    @fast.get("/api/chat/turns")
+    async def api_chat_turns(
+        branch_id: UUID | None = None, before: int | None = Query(default=None, ge=1),
+    ) -> dict[str, Any]:
+        try:
+            turns, has_more, head = await conversation_branches().history(
+                str(branch_id) if branch_id else None, before,
+            )
+        except KeyError as error:
+            raise HTTPException(
+                404, policy("expression", "conversation_branches.copy.missing", str)
+            ) from error
+        return {"turns": turns, "has_more": has_more, "head_turn_id": head}
+
+    @fast.post("/api/chat/branches")
+    async def api_chat_branch_fork(payload: _BranchForkPayload) -> ConversationBranch:
+        try:
+            return await conversation_branches().fork(
+                str(payload.request_id),
+                str(payload.parent_id) if payload.parent_id else None,
+                payload.cut_turn_id,
+            )
+        except KeyError as error:
+            raise HTTPException(
+                404, policy("expression", "conversation_branches.copy.missing", str)
+            ) from error
+        except BranchConflict as error:
+            raise HTTPException(
+                409, policy("expression", "conversation_branches.copy.conflict", str)
+            ) from error
+
+    @fast.post("/api/chat/branches/{branch_id}/turns")
+    async def api_chat_branch_reply(
+        branch_id: UUID, payload: _BranchReplyPayload,
+    ) -> BranchTurn:
+        try:
+            return await conversation_branches().reply(
+                str(branch_id), str(payload.request_id),
+                payload.expected_head, payload.message,
+            )
+        except KeyError as error:
+            raise HTTPException(
+                404, policy("expression", "conversation_branches.copy.missing", str)
+            ) from error
+        except BranchConflict as error:
+            raise HTTPException(
+                409, policy("expression", "conversation_branches.copy.conflict", str)
+            ) from error
 
     @fast.exception_handler(RequestValidationError)
     async def validation_error(
@@ -564,6 +657,36 @@ def build_app(
         except ValueError as error:
             raise HTTPException(409, str(error)) from error
         return item.result()
+
+    @fast.get("/api/plans")
+    async def api_personal_plans() -> list[dict[str, object]]:
+        assert app.initiative is not None
+        return [item.result() for item in await app.initiative.plans.list()]
+
+    @fast.put("/api/plans/{identity}")
+    async def api_save_personal_plan(
+        identity: UUID, payload: PlanInput,
+        version: Annotated[int | None, Query(ge=1)] = None,
+    ) -> dict[str, object]:
+        assert app.initiative is not None
+        try:
+            item = await app.initiative.plans.save(
+                str(identity), payload, version, time.time(),
+            )
+        except PlanConflict as error:
+            raise HTTPException(409, str(error)) from error
+        return item.result()
+
+    @fast.delete("/api/plans/{identity}", status_code=204)
+    async def api_delete_personal_plan(
+        identity: UUID, version: Annotated[int, Query(ge=1)],
+    ) -> Response:
+        assert app.initiative is not None
+        try:
+            await app.initiative.plans.remove(str(identity), version)
+        except PlanConflict as error:
+            raise HTTPException(409, str(error)) from error
+        return Response(status_code=204)
 
     @fast.get("/api/questions/pending")
     async def api_pending_questions() -> dict[str, Any]:

@@ -18,8 +18,10 @@ import tempfile
 import threading
 import time
 from contextlib import asynccontextmanager
+from io import BytesIO
 from unittest.mock import patch
 from uuid import uuid4
+from zipfile import ZipFile
 
 import httpx
 import uvicorn
@@ -34,6 +36,26 @@ from nyx.config import Config
 from nyx.enums import EventType, Source
 from nyx.types import Event, LLMOutput, Tool
 from nyx.enums import InteractionKind
+
+
+def alice_package() -> bytes:
+    card = {
+        "schema_version": 2,
+        "id": "alice",
+        "name": "Alice",
+        "inner_document": [{
+            "section": "identity",
+            "id": "self-understanding",
+            "title": "自我理解",
+            "content": "Alice",
+        }],
+        "long_term_desires": [],
+    }
+    data = BytesIO()
+    with ZipFile(data, "w") as archive:
+        archive.writestr("card.yaml", json.dumps(card, ensure_ascii=False))
+        archive.writestr("canon.md", "你是 Alice。")
+    return data.getvalue()
 
 
 class Model:
@@ -232,14 +254,14 @@ async def stream(client):
             await asyncio.gather(reader, return_exceptions=True)
 
 
-async def terminal(queue, root):
+async def terminal(queue, root, timeout=15):
     async def wait():
         while True:
             kind, value, cursor = await queue.get()
             if kind in ("speak", "ask") and value["correlation_id"] == root:
                 assert cursor
                 return value
-    return await asyncio.wait_for(wait(), 15)
+    return await asyncio.wait_for(wait(), timeout)
 
 
 async def settled(app, ids):
@@ -391,9 +413,8 @@ async def mixed_entry(folder, postgres):
                 event = await until(admitted)
                 assert event.timestamp == yesterday
                 third = await send(client, "再补一句", None)
-                from tests.test_character_cards import package
                 host = app.host
-                await host.register(package())
+                await host.register(alice_package())
                 await host.start("alice", run=False)
                 other = Event(str(uuid4()), time.time(), Source.EXTERNAL, EventType.USER_MESSAGE,
                               {"message": "另一个角色", "discussion": None}, str(uuid4()))

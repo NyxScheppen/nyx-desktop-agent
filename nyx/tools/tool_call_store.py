@@ -1,7 +1,7 @@
 import json
 from typing import Any
 
-from nyx.db import Database
+from nyx.db import Connection, Database
 
 
 class ToolCallStore:
@@ -40,14 +40,22 @@ class ToolCallStore:
         self, log_id: str, result: Any, error: str | None,
     ) -> None:
         """Save the full outcome before acknowledging the graph node."""
+        if self._db.in_transaction:
+            await self._write_execution(self._db.conn, log_id, result, error)
+            return
         async with self._db.transaction() as conn:
-            await conn.execute(
-                "UPDATE tool_execution SET status = ?, result_json = ?, error = ? "
-                "WHERE id = ?",
-                ("success" if error is None else "error",
-                 json.dumps(result, ensure_ascii=False) if error is None else None,
-                 error, log_id),
-            )
+            await self._write_execution(conn, log_id, result, error)
+
+    async def _write_execution(
+        self, conn: Connection, log_id: str, result: Any, error: str | None,
+    ) -> None:
+        await conn.execute(
+            "UPDATE tool_execution SET status = ?, result_json = ?, error = ? "
+            "WHERE id = ? AND status = 'running'",
+            ("success" if error is None else "error",
+             json.dumps(result, ensure_ascii=False) if error is None else None,
+             error, log_id),
+        )
 
     async def clear_executions(self, correlation_id: str) -> None:
         """Drop temporary full results only after the reply has committed."""

@@ -17,6 +17,7 @@ from uuid import uuid4
 from nyx.db import Database
 from nyx.enums import EventType
 from nyx.events.bus import EventBus
+from nyx.planning import PLAN_NUDGE_ORIGIN, PersonalPlans
 from nyx.policy import policy
 from nyx.timezone import USER_TIMEZONE
 from nyx.types import Event
@@ -180,6 +181,7 @@ class Initiative:
     def __init__(self, db: Database, bus: EventBus, autonomous_enabled: bool) -> None:
         self.db = db
         self.bus = bus
+        self.plans = PersonalPlans(db)
         self.autonomous_enabled = autonomous_enabled
         self.expression_lock = asyncio.Lock()
 
@@ -199,6 +201,19 @@ class Initiative:
                 )
             ).fetchone()
         return DEFAULT_COOLDOWN if row is None else int(row["cooldown_minutes"])
+
+    async def latest_proactive_at(self, *, plans_only: bool = False) -> float | None:
+        query = "SELECT MAX(timestamp) AS sent_at FROM event_log WHERE type=?"
+        params: tuple[str, ...] = (EventType.INITIATE_CHAT.value,)
+        if plans_only:
+            query += " AND correlation_id LIKE ?"
+            params += (PLAN_NUDGE_ORIGIN + ":%",)
+        async with self._read():
+            cursor = await self.db.conn.execute(query, params)
+            row = await cursor.fetchone()
+        if row is None or row["sent_at"] is None:
+            return None
+        return float(row["sent_at"])
 
     async def set_cooldown(self, minutes: int) -> int:
         if not MIN_COOLDOWN <= minutes <= MAX_COOLDOWN:

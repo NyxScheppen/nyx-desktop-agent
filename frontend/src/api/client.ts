@@ -44,6 +44,12 @@ export const BASE_URL = import.meta.env.DEV || !isTauriRuntime() ? "" : `http://
 // 统一错误处理：成功返回数据、失败 throw，不包裹 {ok, data}。
 // fetch 网络错误（TypeError）自然上抛不吞；非 2xx 读 body.detail ?? body.error ?? JSON.stringify(body)，
 // 兜底保证 Error.message 非空。
+export class ApiRequestError extends Error {
+  constructor(public readonly status: number, message: string) {
+    super(message);
+  }
+}
+
 async function assertOk(res: Response): Promise<void> {
   if (res.ok) return;
   let detail: unknown;
@@ -54,7 +60,7 @@ async function assertOk(res: Response): Promise<void> {
     detail = `HTTP ${res.status}`;
   }
   const message = typeof detail === "string" ? detail : JSON.stringify(detail);
-  throw new Error(message || `HTTP ${res.status}`); // 空串兜底：防 UI if(sendError) 误判为无错误
+  throw new ApiRequestError(res.status, message || `HTTP ${res.status}`);
 }
 
 async function checkedFetch(url: string, init?: RequestInit): Promise<Response> {
@@ -112,6 +118,57 @@ export async function postChat(
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
+  });
+}
+
+export type ConversationBranch = {
+  id: string;
+  parent_id: string | null;
+  cut_turn_id: string;
+  head_turn_id: string;
+  created_at: number;
+};
+
+export type ConversationTurn = {
+  id: string;
+  position: number;
+  timestamp: number;
+  inputs: { id: string; text: string }[];
+  reply: string;
+};
+
+export function getConversationBranches(): Promise<ConversationBranch[]> {
+  return request(BASE_URL + "/api/chat/branches");
+}
+
+export function getConversationTurns(branch: string | null, before?: number): Promise<{
+  turns: ConversationTurn[];
+  has_more: boolean;
+  head_turn_id: string | null;
+}> {
+  const parameters = new URLSearchParams();
+  if (branch !== null) parameters.set("branch_id", branch);
+  if (before !== undefined) parameters.set("before", String(before));
+  return request(BASE_URL + "/api/chat/turns?" + parameters.toString());
+}
+
+export function forkConversation(
+  requestId: string, parent: string | null, cutTurn: string,
+): Promise<ConversationBranch> {
+  return request(BASE_URL + "/api/chat/branches", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ request_id: requestId, parent_id: parent, cut_turn_id: cutTurn }),
+  });
+}
+
+export function sendConversationBranch(
+  branch: string, requestId: string, head: string, message: string,
+): Promise<ConversationTurn> {
+  return request(BASE_URL + "/api/chat/branches/" + encodeURIComponent(branch) + "/turns", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ request_id: requestId, expected_head: head, message }),
   });
 }
 
@@ -272,6 +329,44 @@ export type ScheduledItem = {
   recurrence: "once" | "daily" | "weekly" | "workdays";
   next_local_time: string | null;
 };
+
+type PlanFields = { title: string; completed: boolean };
+export type CalendarEvent = PlanFields & {
+  kind: "event";
+  start: string;
+  end: string;
+  remind: boolean;
+};
+export type PersonalGoal = PlanFields & {
+  kind: "short_goal" | "long_goal";
+  checkpoint: string | null;
+  progress: string;
+};
+export type PlanInput = CalendarEvent | PersonalGoal;
+export type PersonalPlan = { id: string; version: number } & (
+  CalendarEvent | (PersonalGoal & { progress_updated_at: number })
+);
+
+export function getPersonalPlans(signal?: AbortSignal): Promise<PersonalPlan[]> {
+  return request(`${BASE_URL}/api/plans`, { signal });
+}
+
+export function savePersonalPlan(
+  id: string, data: PlanInput, version?: number,
+): Promise<PersonalPlan> {
+  const query = version === undefined ? "" : `?version=${version}`;
+  return request(`${BASE_URL}/api/plans/${encodeURIComponent(id)}${query}`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(data),
+  });
+}
+
+export async function deletePersonalPlan(id: string, version: number): Promise<void> {
+  await checkedFetch(`${BASE_URL}/api/plans/${encodeURIComponent(id)}?version=${version}`, {
+    method: "DELETE",
+  });
+}
 
 export function getSchedules(signal?: AbortSignal): Promise<ScheduledItem[]> {
   return request(`${BASE_URL}/api/initiative/schedules`, { signal });

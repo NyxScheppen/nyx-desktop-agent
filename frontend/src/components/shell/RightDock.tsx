@@ -6,10 +6,12 @@ export type View =
   | "activity"
   | "task-compose"
   | "tasks"
+  | "plans"
   | "creation"
   | "memory"
   | "behavior"
   | "eval"
+  | "simulation"
   | "history"
   | "settings"
   | "character-create";

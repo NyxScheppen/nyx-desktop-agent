@@ -170,6 +170,11 @@ def slow_score(
     )
 
 
+def has_calendar_intent(message: str) -> bool:
+    pattern = policy("initiative", "calendar_tools.intent", re.Pattern[str])
+    return bool(pattern.search(message))
+
+
 def classify_channel(
     message: str,
     state: CurrentState,
@@ -202,7 +207,7 @@ def classify_channel(
     )
     if explicit_task or policy(
         "initiative", "patterns.tool_intent", re.Pattern[str]
-    ).search(message):
+    ).search(message) or has_calendar_intent(message):
         return ContextMode.SLOW
     return (
         ContextMode.SLOW

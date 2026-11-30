@@ -194,6 +194,7 @@ export type ConversationBranch = {
   head_turn_id: string;
   created_at: number;
   name: string | null;
+  before_turn: boolean;
 };
 
 export type ConversationTurn = {

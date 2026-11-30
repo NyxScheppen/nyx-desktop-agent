@@ -17,6 +17,12 @@ const messageLimit = expressionPolicy.limits.ChatPayload_message_max_length;
 
 type BranchAction = { turn: string; edit: boolean };
 
+function branchLabel(branch: ConversationBranch): string {
+  const id = branch.id.slice(0, 8);
+  if (!branch.name) return [copy.label, new Date(branch.created_at * 1000).toLocaleString(), id].join(" · ");
+  return branch.before_turn ? [branch.name, id].join(" · ") : branch.name;
+}
+
 function branchMessages(turns: ConversationTurn[]): ChatMessage[] {
   return turns.flatMap((turn) => {
     const common = { correlation_id: turn.id, timestamp: turn.timestamp, preloaded: true };
@@ -188,7 +194,7 @@ export default function ConversationBranches({ messages, now, onOpenBook, mobile
       }}>
       <option value="">{copy.main}</option>
       {branches.map((branch) => <option key={branch.id} value={branch.id}>
-        {branch.name ?? (copy.label + " · " + new Date(branch.created_at * 1000).toLocaleString() + " · " + branch.id.slice(0, 8))}
+        {branchLabel(branch)}
       </option>)}
     </select>
   </label>;

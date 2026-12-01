@@ -13,6 +13,7 @@ import type {
   BookListItem,
   Bookmark,
   ChatRequest,
+  CreationAnnotation,
   ReplyAnnotation,
   CurrentState,
   DesireState,
@@ -332,6 +333,31 @@ export async function getActivityResults(params?: {
   const qs = sp.toString();
   return request<Activity[]>(
     `${BASE_URL}/api/activity/results${qs ? `?${qs}` : ""}`,
+  );
+}
+
+export async function getCreationAnnotations(
+  activityId: string,
+): Promise<CreationAnnotation[]> {
+  return request<CreationAnnotation[]>(
+    BASE_URL + "/api/creations/" + encodeURIComponent(activityId) + "/annotations",
+  );
+}
+
+export async function addCreationAnnotation(
+  activityId: string,
+  payload: Pick<
+    CreationAnnotation,
+    "selected_text" | "selection_start" | "selection_end" | "comment"
+  >,
+): Promise<CreationAnnotation> {
+  return request<CreationAnnotation>(
+    BASE_URL + "/api/creations/" + encodeURIComponent(activityId) + "/annotations",
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    },
   );
 }
 

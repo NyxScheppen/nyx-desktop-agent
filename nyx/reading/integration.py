@@ -111,6 +111,7 @@ class ReadingIntegration:
                         "source_text": text,
                         "source_name": book.title,
                         "author": book.author,
+                        "source_owner": book.origin,
                         "block_key": json.dumps(
                             [state.get("cursor", {}), cursor], sort_keys=True
                         ),
@@ -150,6 +151,7 @@ class ReadingIntegration:
                     source_name,
                     correlation_id,
                     author=str(pending.get("author", "")),
+                    source_owner=str(pending.get("source_owner", "external")),
                     source_chunk_id=chunk_id,
                     profile=cast(dict[str, object], raw_profile)
                     if isinstance(raw_profile, dict)

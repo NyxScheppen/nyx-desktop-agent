@@ -7,6 +7,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import time
 from contextlib import ExitStack
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -19,7 +20,8 @@ from playwright.async_api import Locator, Page, async_playwright
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
-from nyx.enums import EventType, TickType  # noqa: E402
+from nyx.activity.store import ActivityStore  # noqa: E402
+from nyx.enums import ActivityStatus, ActivityType, EventType, TickType  # noqa: E402
 from nyx.eval.acceptance import (  # noqa: E402
     REPORT_PATH,
     AcceptanceDriver,
@@ -28,12 +30,104 @@ from nyx.eval.acceptance import (  # noqa: E402
 )
 from nyx.policy import policy  # noqa: E402
 from nyx.timezone import USER_TIMEZONE  # noqa: E402
+from nyx.types import Activity  # noqa: E402
 
 CONTINUITY = runpy.run_path(
     str(Path(__file__).with_name("nyx-p5-companion-continuity-e2e.py"))
 )
 SUPPORT = CONTINUITY["support"]
 SANDBOX = runpy.run_path(str(Path(__file__).with_name("nyx-p5-sandbox-e2e.py")))
+
+
+class BrowserModel(CONTINUITY["Model"]):
+    async def complete(self, messages, **kwargs):
+        output = await super().complete(messages, **kwargs)
+        kind = kwargs["output_type"]
+        if kind == "source_digest":
+            output.content = json.dumps({
+                "summary": "用户作品中的虚构场景", "themes": ["灯塔"],
+                "content_category": "fiction",
+                "points": [{"topic": "灯塔", "content": "叙述者推开了虚构的门。"}],
+            })
+        elif kind == "creation_plan":
+            output.content = json.dumps({"theme": "灯塔", "form": "essay"})
+        elif kind == "creation":
+            output.content = json.dumps({"title": "新作", "content": "灯塔又亮了。"})
+        return output
+
+
+async def creative_works(page: Page, app, client, model) -> None:
+    store = ActivityStore(app.database)
+    now = time.time()
+    old = Activity("works-fixture", ActivityType.CREATION, "browser",
+                   ActivityStatus.COMPLETED, {
+                       "result": {"title": "尼克斯的旧作", "content": "灯🙂亮了。\n我走近灯塔。"},
+                   }, now, now)
+    await store.insert(old)
+    await page.get_by_role("button", name="创作", exact=True).click()
+    panel = page.locator(".creation-panel")
+    await panel.locator('input[type="file"]').set_input_files({
+        "name": "我的灯塔.md", "mimeType": "text/markdown",
+        "buffer": "# 我的灯塔\n我推开了虚构的门。".encode(),
+    })
+    work = panel.get_by_role("listitem").filter(has_text="我的灯塔")
+    await work.get_by_text("你的原创作品", exact=True).wait_for()
+    plain = await client.post("/api/books", files={
+        "file": ("我的随笔.txt", "我的第二篇作品。".encode(), "text/plain"),
+    })
+    assert plain.status_code == 201 and plain.json()["origin"] == "user"
+    assert not any(kind == "source_digest" for kind, _, _ in model.calls)
+    await work.get_by_role("button", name="给尼克斯看").click()
+
+    async def read_user_work():
+        for kind, _, messages in model.calls:
+            if kind == "source_digest":
+                source = json.loads(messages[-1]["content"])
+                if source["source"]["owner"] == "user":
+                    return source["source_text"]
+        return None
+
+    assert "我推开了虚构的门。" in await SUPPORT["until"](read_user_work)
+    old_work = panel.get_by_role("button", name="尼克斯的旧作", exact=False)
+    await old_work.click()
+    body = panel.locator(".creation-record__body")
+    await body.evaluate("""element => {
+        const range = document.createRange();
+        range.setStart(element.firstChild, 1);
+        range.setEnd(element.firstChild, 3);
+        const selection = window.getSelection();
+        selection.removeAllRanges();
+        selection.addRange(range);
+        element.dispatchEvent(new MouseEvent("mouseup", { bubbles: true }));
+    }""")
+    await panel.get_by_role("textbox", name="你的批注").fill("好喜欢这束光")
+    await panel.get_by_role("button", name="保存批注").click()
+    await panel.get_by_text("好喜欢这束光", exact=True).wait_for()
+    await panel.get_by_role("button", name="← 返回书架").click()
+    await old_work.click()
+    await panel.get_by_text("好喜欢这束光", exact=True).wait_for()
+
+    endpoint = "/api/creations/works-fixture/annotations"
+    response = await client.get(endpoint)
+    assert response.json()[0]["selected_text"] == "🙂"
+    invalid = await client.post(endpoint, json={
+        "selection_start": 1, "selection_end": 2, "selected_text": "🙂",
+        "comment": "选区只含半个字符",
+    })
+    assert invalid.status_code == 422
+    await app.activity.assign_creation_task("写一篇灯塔随笔")
+
+    async def subsequent_creation_prompt():
+        return next((
+            messages[-1]["content"]
+            for kind, _, messages in model.calls if kind == "creation"
+        ), None)
+
+    prompt = await SUPPORT["until"](subsequent_creation_prompt)
+    assert '"nyx_quote": "🙂"' in prompt
+    assert '"user_comment": "好喜欢这束光"' in prompt
+    assert "来源为用户原创作品《我的灯塔》" in prompt
+    print("PASS: upload, reading attribution, persisted Unicode annotation and creation feedback")
 
 
 def free_port() -> int:
@@ -414,7 +508,7 @@ async def main() -> None:
         patch("nyx.api.routes.policy", local_ports),
         ExitStack() as stack,
     ):
-        model = CONTINUITY["Model"](None)
+        model = BrowserModel(None)
         async with SUPPORT["fixture"](
             Path(directory), model, fast=True, port=backend_port,
         ) as (app, client, _):
@@ -469,6 +563,7 @@ async def main() -> None:
                         )
                         await personal_plans(desktop, mobile, app, model)
                         await singleton_settings(desktop, mobile)
+                        await creative_works(desktop, app, client, model)
                     finally:
                         await browser.close()
             finally:

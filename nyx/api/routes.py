@@ -60,6 +60,7 @@ from nyx.types import (
     Book,
     BookListItem,
     Bookmark,
+    CreationAnnotation,
     CurrentState,
     DesireState,
     EvalRecord,
@@ -402,6 +403,41 @@ class _WebTaskPayload(BaseModel):
 class _BookTaskPayload(BaseModel):
     book_id: str = Field(..., min_length=1)
     target_paragraph: int = Field(..., ge=1)
+
+
+class _CreationAnnotationPayload(BaseModel):
+    selected_text: str = Field(
+        ...,
+        min_length=1,
+        max_length=policy(
+            "activity", "limits.CreationAnnotationPayload_text_max_length", int
+        ),
+    )
+    selection_start: int = Field(..., ge=0)
+    selection_end: int = Field(..., ge=1)
+    comment: str = Field(
+        ...,
+        min_length=1,
+        max_length=policy(
+            "activity", "limits.CreationAnnotationPayload_comment_max_length", int
+        ),
+    )
+
+    @model_validator(mode="after")
+    def validate_content(self) -> "_CreationAnnotationPayload":
+        if not self.selected_text.strip() or not self.comment.strip():
+            raise ValueError(
+                policy(
+                    "activity", "copy.ActivityPanel.creation_annotation_empty_text", str
+                )
+            )
+        if self.selection_end <= self.selection_start:
+            raise ValueError(
+                policy(
+                    "activity", "copy.ActivityPanel.creation_annotation_range_text", str
+                )
+            )
+        return self
 
 
 def sanitize_filename(name: str) -> str:
@@ -912,6 +948,44 @@ def build_app(
         selected_type = ActivityType.CREATION if activity_type == "creation" else None
         return await app.activity.get_results(limit, offset, selected_type)
 
+    @fast.get("/api/creations/{activity_id}/annotations")
+    async def api_creation_annotations(activity_id: str) -> list[CreationAnnotation]:
+        try:
+            return await app.activity.get_creation_annotations(activity_id)
+        except KeyError as error:
+            raise HTTPException(
+                404,
+                policy(
+                    "activity",
+                    "copy.ActivityPanel.creation_annotation_missing_text",
+                    str,
+                ),
+            ) from error
+
+    @fast.post("/api/creations/{activity_id}/annotations", status_code=201)
+    async def api_add_creation_annotation(
+        activity_id: str, payload: _CreationAnnotationPayload
+    ) -> CreationAnnotation:
+        try:
+            return await app.activity.add_creation_annotation(
+                activity_id,
+                payload.selected_text,
+                payload.selection_start,
+                payload.selection_end,
+                payload.comment,
+            )
+        except KeyError as error:
+            raise HTTPException(
+                404,
+                policy(
+                    "activity",
+                    "copy.ActivityPanel.creation_annotation_missing_text",
+                    str,
+                ),
+            ) from error
+        except ValueError as error:
+            raise HTTPException(status_code=422, detail=str(error)) from error
+
     @fast.get("/api/tasks")
     async def api_tasks() -> list[AssignedTask]:
         return await app.activity.list_tasks()
@@ -1090,22 +1164,32 @@ def build_app(
     @fast.post("/api/books", status_code=201)
     async def api_books(file: UploadFile = File(...)) -> Book:
         filename = sanitize_filename(file.filename or "book.epub")
-        if Path(filename).suffix.lower() != ".epub":
+        suffix = Path(filename).suffix.lower()
+        is_epub = suffix == ".epub"
+        if not is_epub and suffix not in policy(
+            "reading", "text_work.extensions", frozenset[str]
+        ):
             raise HTTPException(
                 status_code=400, detail=policy("api", "routes.copy.api_books_text", str)
             )
+        max_bytes = (
+            max_epub_bytes if is_epub
+            else policy("reading", "text_work.max_upload_bytes", int)
+        )
         data = bytearray()
         total = 0
         while chunk := await file.read(1 << 20):
             total += len(chunk)
-            if total > max_epub_bytes:
+            if total > max_bytes:
                 raise HTTPException(
                     status_code=400,
                     detail=policy("api", "routes.copy.api_books_text_3", str),
                 )
             data += chunk
         try:
-            return await app.reading.import_book(filename, bytes(data))
+            if is_epub:
+                return await app.reading.import_book(filename, bytes(data))
+            return await app.reading.import_text_work(filename, bytes(data))
         except DuplicateBookError as error:
             raise HTTPException(
                 status_code=409,

@@ -383,7 +383,19 @@
       "form": "形式：",
       "theme": "主题：",
       "p_2": "来自创作活动 · ",
-      "p_3": "来源："
+      "p_3": "来源：",
+      "creator_label": "尼克斯创作",
+      "my_works": "我的作品",
+      "upload_work": "上传我的作品（TXT 或 Markdown）",
+      "show_work": "给尼克斯看",
+      "work_queued": "已安排尼克斯阅读这篇作品",
+      "work_read": "尼克斯已读过这篇作品",
+      "annotation_instruction": "选中作品中的文字后，可以在这里写批注。",
+      "annotation_placeholder": "写下这段文字的批注…",
+      "annotation_save": "保存批注",
+      "annotation_error": "作品批注加载或保存失败。",
+      "annotation_title": "你的批注",
+      "annotation_selection_too_long": "选中的片段太长，请缩短后再批注。"
     },
     "MemoryPanel": {
       "text": "对话原文",

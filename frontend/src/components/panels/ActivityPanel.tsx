@@ -1,5 +1,7 @@
 import { formatPolicyText } from "../../lib/policy";
 import activityPolicy from "../../../../nyx/settings/activity.json";
+import frontendPolicy from "../../../../nyx/settings/frontend.json";
+import readingPolicy from "../../../../nyx/settings/reading.json";
 import { formatClock, formatDate, formatDateTime } from "../../lib/time";
 import { useEffect, useMemo, useRef, useState, type FormEvent, type PointerEvent } from "react";
 import { captureScope, isScopeCurrent } from "../../api/characterScope";
@@ -37,10 +39,21 @@ function taskTarget(task: AssignedTask, books: BookListItem[]): string {
   }
   if (task.type === "creation") return activityPolicy.copy.ActivityPanel.text_3;
   const book = books.find((item) => item.id === task.book_id);
-  const name = book?.title ?? task.book_id ?? activityPolicy.copy.ActivityPanel.text_4;
+  const name = book === undefined
+    ? task.book_id ?? activityPolicy.copy.ActivityPanel.text_4
+    : book.origin === "user"
+      ? book.title + " · " + readingPolicy.copy.BookshelfView.user_work_label
+      : book.title;
   return task.target_paragraph === null
     ? name
     : formatPolicyText(activityPolicy.templates.ActivityPanel.text_2, { p0: name, p1: task.target_paragraph });
+}
+
+function activityWorkOrigin(activity: Activity, books: BookListItem[]): string | null {
+  if (activity.type === "creation") return frontendPolicy.copy.CreationPanel.creator_label;
+  if (activity.type !== "reading" || typeof activity.progress.book_id !== "string") return null;
+  const book = books.find((item) => item.id === activity.progress.book_id);
+  return book?.origin === "user" ? readingPolicy.copy.BookshelfView.user_work_label : null;
 }
 
 export default function ActivityPanel({ view = "activity" }: { view?: "activity" | "tasks" | "task-compose" | "task-list" }) {
@@ -204,7 +217,15 @@ export default function ActivityPanel({ view = "activity" }: { view?: "activity"
           <form className="task-form" onSubmit={(event) => void submitTask(event, "book")}>
             <h4>{activityPolicy.copy.ActivityPanel.h4}</h4>
             <div className="task-form__row">
-              <label className="task-field"><span>{activityPolicy.copy.ActivityPanel.h4}</span><select value={bookId} disabled={books.length === 0} onChange={(event) => changeBook(event.target.value)}>{books.length === 0 && <option value="">{activityPolicy.copy.ActivityPanel.option}</option>}{books.map((book) => <option key={book.id} value={book.id}>{book.title}</option>)}</select></label>
+              <label className="task-field">
+                <span>{activityPolicy.copy.ActivityPanel.h4}</span>
+                <select value={bookId} disabled={books.length === 0} onChange={(event) => changeBook(event.target.value)}>
+                  {books.length === 0 && <option value="">{activityPolicy.copy.ActivityPanel.option}</option>}
+                  {books.map((book) => <option key={book.id} value={book.id}>
+                    {book.title}{book.origin === "user" ? " · " + readingPolicy.copy.BookshelfView.user_work_label : ""}
+                  </option>)}
+                </select>
+              </label>
               <label className="task-field task-field--target"><span>{activityPolicy.copy.ActivityPanel.span_2}</span><input type="number" min={1} max={selectedBook?.total_paragraphs ?? 1} value={target} onChange={(event) => setTarget(event.target.value)} /></label>
             </div>
             {preview.length > 0 && <ol className="task-preview" aria-label={activityPolicy.copy.ActivityPanel.aria_label_2}>{preview.map((paragraph) => <li key={paragraph.id} className={paragraph.index === targetParagraph ? "task-preview__item task-preview__item--target" : "task-preview__item"}><span>{activityPolicy.copy.ActivityPanel.span_3}{paragraph.index}{activityPolicy.copy.ActivityPanel.span_4}</span><p>{paragraph.text}</p></li>)}</ol>}
@@ -322,6 +343,9 @@ export default function ActivityPanel({ view = "activity" }: { view?: "activity"
                   <span className="panel-item__meta">
                     {timeLabel(activity.started_at)}
                   </span>
+                  {activityWorkOrigin(activity, books) !== null && (
+                    <span className="panel-item__meta">{activityWorkOrigin(activity, books)}</span>
+                  )}
                   {result !== null && (
                     <span className="panel-item__meta timeline__result">{result}</span>
                   )}
@@ -343,6 +367,7 @@ export default function ActivityPanel({ view = "activity" }: { view?: "activity"
           {history.map((activity) => <li key={activity.id} className="panel-item">
             <span className="panel-item__main">{ACTIVITY_TYPE_LABELS[activity.type]} <span className="panel-badge">{ACTIVITY_STATUS_LABELS[activity.status]}</span></span>
             <span className="panel-item__meta">{formatDateTime(activity.started_at)}</span>
+            {activityWorkOrigin(activity, books) !== null && <span className="panel-item__meta">{activityWorkOrigin(activity, books)}</span>}
             {formatResult(activity) !== null && <span className="panel-item__meta">{formatResult(activity)}</span>}
             <ExplorationTrace activity={activity} onOpen={() => setSelectedExplorationId(activity.id)} />
           </li>)}

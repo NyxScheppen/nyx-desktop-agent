@@ -39,6 +39,7 @@ from nyx.reading.integration import (
     ReadingIntegration,
 )
 from nyx.reading.store import ReadingStore
+from nyx.reading.text_work import parse_text_work
 from nyx.types import (
     Annotation,
     Book,
@@ -68,6 +69,12 @@ def _desire_value(values: list[DesireValue], type_: DesireType) -> float:
         if v.type is type_:
             return v.value
     return 0.0
+
+
+def _work_context(book: Book) -> str:
+    if book.origin != "user":
+        return ""
+    return "\n\n" + policy("reading", "facade.copy.user_work_context", str)
 
 
 def _selection_matches(
@@ -199,6 +206,21 @@ class ReadingFacade:
             raise DuplicateBookError(book.id, book.title)
         return book
 
+    async def import_text_work(self, filename: str, data: bytes) -> Book:
+        """Import a user-authored UTF-8 text or Markdown work into the reading shelf."""
+        result = await asyncio.to_thread(parse_text_work, filename, data)
+        book, inserted = await self._store.insert_book_with_paragraphs(
+            result.title,
+            "",
+            filename,
+            result.content_hash,
+            result.segments,
+            origin="user",
+        )
+        if not inserted:
+            raise DuplicateBookError(book.id, book.title)
+        return book
+
     # ---- 阅读系统：进度 / 书架 / 分页 ----
 
     async def list_books(self) -> list[BookListItem]:
@@ -285,7 +307,9 @@ class ReadingFacade:
             )
             if start > book.total_paragraphs:
                 return {
+                    "book_id": book.id,
                     "book": book.title,
+                    "source_owner": book.origin,
                     "target_paragraph": progress.nyx_position,
                     "completed": True,
                 }
@@ -294,7 +318,9 @@ class ReadingFacade:
             raise ValueError(policy("reading", "facade.copy.list_paragraphs_text", str))
         if progress.revision > 0 and target_paragraph <= progress.nyx_position:
             return {
+                "book_id": book.id,
                 "book": book.title,
+                "source_owner": book.origin,
                 "target_paragraph": progress.nyx_position,
                 "completed": explicit_target or progress.read_count > 0,
             }
@@ -313,6 +339,7 @@ class ReadingFacade:
         return {
             "book_id": book.id,
             "book": book.title,
+            "source_owner": book.origin,
             "target_paragraph": advanced.nyx_position,
             "completed": target_paragraph >= book.total_paragraphs,
         }
@@ -454,8 +481,12 @@ class ReadingFacade:
         has_question = any(behavior in QUESTION_BEHAVIORS for behavior in behaviors)
         try:
             async with semaphore:
+                book = await self._store.find_book(book_id)
+                if book is None:
+                    return
                 question_succeeded = await self._companion.dispatch(
-                    book_id, paragraph_index, text, behaviors, mutter, state
+                    book_id, paragraph_index, text, behaviors, mutter, state,
+                    work_context=_work_context(book),
                 )
             if has_question and question_succeeded:
                 self._question_cooldown_at = time.monotonic()
@@ -712,6 +743,7 @@ class ReadingFacade:
             policy("reading", "facade.copy.build_reply_context_text", str),
             policy("reading", "facade.copy.build_reply_context_text_2", str),
             policy("reading", "facade.copy.build_reply_context_text_3", str),
+            _work_context(book).strip(),
             policy("reading", "facade.templates.build_reply_context_text", str).format(
                 p0=book.title
             ),

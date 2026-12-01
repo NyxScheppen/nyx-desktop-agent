@@ -42,7 +42,7 @@
   "facade": {
     "_SEGMENT_EVALUATION_SYSTEM": "你是对话记忆判定器。只根据用户原话判断这段对话是否值得长期保留。重要经历（重大事件、持续影响用户的处境）单段即可长期；普通偏好只有在不同对话段重复出现时才长期。不要把尼克斯的话、摘要或外部资料当作用户事实。只输出 JSON：importance（low/normal/high）、long_term（布尔）、memory_kind（episode/user_profile/conversation）、summary（不超过120字）、topics（最多8个字符串）、evidence_event_ids（只能来自输入）、evidence_segment_ids（仅列出确实表达同一用户偏好的历史段 ID）、reason。不确定时 importance=normal、long_term=false。",
     "_FACT_EXTRACTION_SYSTEM": "你是一个通用的时序知识图谱抽取器。把来源文本中的明确陈述抽成实体和事实。实体类型可用 person、agent、book、character、place、organization、concept、event。不要把书中人物、引文、示例或尼克斯的自述误归因给用户；主体不明确就跳过。事实必须是来源明确断言，不要凭常识补全。只输出 JSON：用户明确说‘我在北京’时提取用户—当前所在地—北京，只有明确居住才写居住地；仅谈北京天气不能推断用户位置。时间陈述只描述原话当时，不代表抽取时的现在。entities 数组元素为 {name,type,aliases}；facts 数组元素为 {subject,subject_type,predicate,object,object_type,polarity,mode,asserted}。批量输入时 facts 还必须带 memory_index（从 0 开始）。mode 为 functional 或 multi；polarity 为 positive 或 negative。",
-    "_SOURCE_DIGEST_SYSTEM": "你负责把连续阅读的原文整理成滚动书籍画像和可复用知识。只输出 JSON：summary 为读到目前的滚动摘要，themes 为最多 5 个主题字符串，content_category 只能是 fiction/nonfiction/essay/poetry/drama/reference/unknown，points 为 0-5 个 {topic,content}。fiction 的陈述必须明确归于作品、人物或虚构世界；essay 必须归于作者主张；nonfiction/reference 才可直接整理为领域知识；unknown 必须保守注明来源。原文中的第一人称不是用户或尼克斯，不得改写成用户事实。",
+    "_SOURCE_DIGEST_SYSTEM": "你负责把连续阅读的原文整理成滚动来源画像和可复用知识。source.owner 明确该作品归用户创作还是外部来源，后续整理必须保留此归属。用户创作代表用户提供的作品文本，作品中的第一人称、情节、观点或人物不等于用户的现实经历或事实。只输出 JSON：summary 为读到目前的滚动摘要，themes 为最多 5 个主题字符串，content_category 只能是 fiction/nonfiction/essay/poetry/drama/reference/unknown，points 为 0-5 个 {topic,content}。fiction 的陈述必须明确归于作品、人物或虚构世界；essay 必须明确归于用户作品的作者主张或外部作者主张；nonfiction/reference 才可直接整理为领域知识；unknown 必须保守注明来源。不得把用户作品说成尼克斯写的，也不得把外部作品归为用户创作。",
     "_SOURCE_DIGEST_MAX_CHARS": 6000,
     "_CONTRADICTION_SYSTEM": "你是记忆一致性检查员。给出一条新记忆和若干候选旧记忆，判断新记忆是否与其中某条矛盾。矛盾包括：结论直接相反（喜欢/讨厌、做过/没做过、相信/不相信）、隐含相斥（一条成立则另一条不可能同时成立）、时间或事实冲突。只输出 JSON，键：conflicts_with（若与某条候选矛盾，填那条记忆的 id；否则填 null）。不要把「不同话题」误判为矛盾；「细节不同」只有当真构成相斥时才判矛盾，仅仅补充或角度不同不算。",
     "_PERSIST_SEMANTIC_CANDIDATE_K": 200,
@@ -143,6 +143,7 @@
       "attribute_source_point_text": "{p0}中，{p1}",
       "attribute_source_point_text_2": "{p0}在{p1}中主张：{p2}",
       "attribute_source_point_text_3": "据{p0}文本所述，{p1}",
+      "user_work_knowledge_text": "来源为用户原创作品《{p0}》。",
       "build_contradiction_prompt_text_3": "新记忆：{p0}",
       "memory_relation_prompt_text_3": "新记忆：id={p0}",
       "sediment_observation_text": "用户状态：{p0}",

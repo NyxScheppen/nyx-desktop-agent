@@ -1,5 +1,8 @@
+import json
+from collections.abc import Sequence
 from typing import Any, cast
 
+from nyx.enums import ActivityType, MemoryKind
 from nyx.inner_life.document import render_document
 from nyx.policy import policy
 from nyx.types import Activity, CurrentState, Memory
@@ -21,6 +24,22 @@ def creation_form(form_id: str) -> dict[str, str]:
             )
         )
     return form
+
+
+def creation_selection_matches(
+    text: str, start: int, end: int, selected_text: str
+) -> bool:
+    """Validate browser UTF-16 offsets against the immutable creation body."""
+    if start < 0 or end <= start:
+        return False
+    encoded = text.encode("utf-16-le")
+    if end * 2 > len(encoded):
+        return False
+    try:
+        selected = encoded[start * 2 : end * 2].decode("utf-16-le")
+    except UnicodeDecodeError:
+        return False
+    return selected == selected_text
 
 
 def parse_creation_plan(data: dict[str, Any]) -> tuple[str, str]:
@@ -66,6 +85,7 @@ def build_creation_context(
     observation: dict[str, str],
     *,
     topic: str | None = None,
+    annotations: Sequence[tuple[str, str, str]] = (),
 ) -> str:
     """创作参考上下文：风格 + 主题 + 知识库参考 + 当前屏幕灵感。"""
     topic = (
@@ -85,20 +105,44 @@ def build_creation_context(
             ).format(p0=topic)
         )
     if references:
-        refs = "\n".join(
-            f"- {m.summary}：{m.content[:KNOWLEDGE_REF_CHARS]}"
-            for m in references[
-                : policy(
+        refs: list[str] = []
+        for memory in references[:policy(
+            "activity",
+            "creation.parameters.build_creation_context_refs_chars_or_items",
+            int,
+        )]:
+            if (
+                memory.kind is MemoryKind.ACTIVITY
+                and ActivityType.CREATION.value in memory.topics
+            ):
+                label = policy(
                     "activity",
-                    "creation.parameters.build_creation_context_refs_chars_or_items",
-                    int,
+                    "creation.templates.creation_reference_nyx_work_text",
+                    str,
                 )
-            ]
-        )
+            else:
+                label = policy(
+                    "activity",
+                    "creation.templates.creation_reference_source_text",
+                    str,
+                )
+            refs.append(
+                f"- {label} · {memory.summary}："
+                f"{memory.content[:KNOWLEDGE_REF_CHARS]}"
+            )
         parts.append(
             policy(
                 "activity", "creation.templates.build_creation_context_text", str
-            ).format(p0=refs)
+            ).format(p0="\n".join(refs))
+        )
+    if annotations:
+        parts.append(
+            policy(
+                "activity", "creation.templates.creation_annotation_context_text", str
+            ).format(p0=json.dumps([
+                {"title": title, "nyx_quote": quote, "user_comment": comment}
+                for title, quote, comment in annotations
+            ], ensure_ascii=False))
         )
     window = observation.get("window_title", "").strip()
     screen = observation.get("screen_summary", "").strip()

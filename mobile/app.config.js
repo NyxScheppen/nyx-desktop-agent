@@ -9,11 +9,11 @@ module.exports = ({ config }) => {
     ...config,
     name: policy.app_name,
     slug: "nyx-mobile",
-    version: "0.1.7",
+    version: "0.1.8",
     platforms: ["android"],
     android: {
       package: "app.nyx.mobile",
-      versionCode: 8,
+      versionCode: 9,
       icon: "./assets/icon.png",
       adaptiveIcon: { foregroundImage: "./assets/icon-adaptive.png" },
       softwareKeyboardLayoutMode: "resize",

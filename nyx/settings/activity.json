@@ -57,7 +57,8 @@
       "plan_theme_max_chars": 400,
       "build_creation_system_voice_text": "[创作要求]\n依据当前内在文档中的表达倾向与审美理解写，让文字有你的情绪底色。遵循给定风格与此刻审美，可借鉴参考记忆，但绝不编造不存在的知识；当前屏幕灵感只作启发，勿照搬。按 JSON 输出 {title, content}。输出前在内部检查主题一致、事实有据、标题和正文非空，只给出最终 JSON。",
       "build_creation_plan_system_text": "[创作规划要求]\n根据创作意图和当前内在文档，先确定一个具体、可完成的主题，并从给定形式中选择最合适的一项。主题应服务于这一次作品，不要扩写成长期欲望。只输出 JSON：{theme, form}。form 必须使用给定形式 ID。",
-      "build_creation_context_refs_chars_or_items": 3
+      "build_creation_context_refs_chars_or_items": 3,
+      "annotation_reference_limit": 3
     },
     "templates": {
       "build_creation_plan_context_text": "创作意图：{p0}\n可用形式：{p1}",
@@ -66,7 +67,10 @@
       "build_creation_system_text_2": "{p0}\n\n[当前内在文档]\n{p1}\n\n{p2}\n\n{p3}",
       "build_creation_context_text_2": "风格：{p0}",
       "build_creation_context_text_3": "主题：{p0}",
-      "build_creation_context_text_4": "当前屏幕灵感：{p0}"
+      "build_creation_context_text_4": "当前屏幕灵感：{p0}",
+      "creation_reference_nyx_work_text": "尼克斯旧作",
+      "creation_reference_source_text": "参考资料（保留内容中的作者归属）",
+      "creation_annotation_context_text": "用户对你旧作的批注。nyx_quote 是你的旧作选段，user_comment 是用户反馈。按作品和相关性参考，保留原有归属。\n{p0}"
     },
     "copy": {
       "build_creation_system_text": "无",
@@ -114,7 +118,8 @@
       "run_creation_text_3": "创作参考",
       "run_web_task_text_3": "网页正文抓取失败",
       "run_web_task_text_4": "网页正文抓取失败或为空",
-      "_run_llm_activity_extra_text": "读物信息"
+      "_run_llm_activity_extra_text": "读物信息",
+      "add_creation_annotation_text": "批注引用与创作正文不一致"
     },
     "templates": {
       "run_llm_activity_text": "活动类型：{p0}",
@@ -211,7 +216,9 @@
     "ObservePayload_window_title_max_length": 512,
     "ObservePayload_idle_seconds_le": 253402300799,
     "ObservePayload_sampled_at_le": 253402300799,
-    "WebTaskPayload_url_max_length": 2048
+    "WebTaskPayload_url_max_length": 2048,
+    "CreationAnnotationPayload_text_max_length": 2000,
+    "CreationAnnotationPayload_comment_max_length": 2000
   },
   "llm_result": {
     "templates": {
@@ -239,7 +246,7 @@
       "text_9": "安排中…",
       "text_10": "安排网页",
       "h4": "书籍",
-      "option": "暂无 EPUB",
+      "option": "暂无可读作品",
       "span_2": "目标段落",
       "aria_label_2": "目标段落预览",
       "span_3": "第 ",
@@ -267,7 +274,10 @@
       "span_5": "◀ 现在",
       "button_6": "关闭探索过程",
       "aria_label_7": "历史活动记录",
-      "p_6": "暂无历史活动"
+      "p_6": "暂无历史活动",
+      "creation_annotation_missing_text": "创作作品不存在",
+      "creation_annotation_empty_text": "批注引用和内容不能为空",
+      "creation_annotation_range_text": "批注选区范围无效"
     }
   },
   "scheduler": {},

@@ -571,6 +571,16 @@ export type Activity = {
   ended_at: number | null;
 };
 
+export type CreationAnnotation = {
+  id: string;
+  activity_id: string;
+  selected_text: string;
+  selection_start: number;
+  selection_end: number;
+  comment: string;
+  created_at: number;
+};
+
 export type ActivitySnapshot = {
   current: Activity | null;
   schedule: Activity[];
@@ -602,6 +612,7 @@ export type Book = {
   total_paragraphs: number;
   created_at: number;
   updated_at: number;
+  origin: "external" | "user";
 };
 
 export type BookListItem = {
@@ -612,6 +623,7 @@ export type BookListItem = {
   total_paragraphs: number;
   user_position: number; // 读到第几段；未读 0
   last_read_at: number | null; // 未读 null（书架排序键）
+  origin: "external" | "user";
 };
 
 export type Paragraph = {

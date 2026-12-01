@@ -42,6 +42,7 @@ from nyx.types import (
     Activity,
     AssignedTask,
     Book,
+    CreationAnnotation,
     CurrentState,
     Event,
     ReadingProgress,
@@ -320,6 +321,47 @@ class ActivityFacade:
     ) -> list[Activity]:
         """跨天历史产出（读书笔记/探索发现/创作内容），按结束时间倒序。"""
         return await self._store.list_results(limit, offset, activity_type)
+
+    async def get_creation_annotations(
+        self, activity_id: str
+    ) -> list[CreationAnnotation]:
+        activity = await self._store.get(activity_id)
+        if (
+            activity is None
+            or activity.type is not ActivityType.CREATION
+            or activity.status is not ActivityStatus.COMPLETED
+        ):
+            raise KeyError(activity_id)
+        return await self._store.list_creation_annotations(activity_id)
+
+    async def add_creation_annotation(
+        self,
+        activity_id: str,
+        selected_text: str,
+        selection_start: int,
+        selection_end: int,
+        comment: str,
+    ) -> CreationAnnotation:
+        activity = await self._store.get(activity_id)
+        if (
+            activity is None
+            or activity.type is not ActivityType.CREATION
+            or activity.status is not ActivityStatus.COMPLETED
+        ):
+            raise KeyError(activity_id)
+        result = activity.progress.get("result")
+        content = cast(dict[str, object], result).get("content") if isinstance(
+            result, dict
+        ) else None
+        if not isinstance(content, str) or not _creation.creation_selection_matches(
+            content, selection_start, selection_end, selected_text
+        ):
+            raise ValueError(
+                policy("activity", "facade.copy.add_creation_annotation_text", str)
+            )
+        return await self._store.insert_creation_annotation(
+            activity_id, selected_text, selection_start, selection_end, comment.strip()
+        )
 
     async def list_tasks(self) -> list[AssignedTask]:
         return await self._store.list_tasks()
@@ -856,12 +898,20 @@ class ActivityFacade:
                 ]
             obs = await self._get_observation()
             state = await self._get_state()
+            annotation_limit = policy(
+                "activity",
+                "creation.parameters.annotation_reference_limit",
+                int,
+            )
             context = _build_creation_context(
                 activity,
                 str(checkpoint["form_label"]),
                 references,
                 obs,
                 topic=theme,
+                annotations=await self._store.recent_creation_annotations(
+                    annotation_limit
+                ),
             )
             system = _build_creation_system(
                 self._canon,

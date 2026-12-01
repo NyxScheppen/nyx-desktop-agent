@@ -1,7 +1,9 @@
 import json
+import time
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from typing import Any, cast
+from uuid import uuid4
 
 import aiosqlite
 
@@ -13,7 +15,7 @@ from nyx.enums import (
     AssignedTaskType,
 )
 from nyx.policy import policy
-from nyx.types import Activity, AssignedTask
+from nyx.types import Activity, AssignedTask, CreationAnnotation
 
 _COLS = "id, type, schedule_block_id, status, progress, started_at, ended_at"
 _TASK_COLS = (
@@ -257,6 +259,78 @@ class ActivityStore:
             rows = await cursor.fetchall()
         return [_row_to_activity(r) for r in rows]
 
+    async def list_creation_annotations(
+        self, activity_id: str
+    ) -> list[CreationAnnotation]:
+        async with self._operation():
+            cursor = await self._db.conn.execute(
+                "SELECT id, activity_id, selected_text, selection_start, "
+                "selection_end, comment, created_at FROM creation_annotation "
+                "WHERE activity_id = ? ORDER BY created_at, id",
+                (activity_id,),
+            )
+            rows = await cursor.fetchall()
+        return [_row_to_creation_annotation(row) for row in rows]
+
+    async def recent_creation_annotations(
+        self, limit: int
+    ) -> list[tuple[str, str, str]]:
+        """Return the latest feedback with its original work title."""
+        async with self._operation():
+            cursor = await self._db.conn.execute(
+                "SELECT a.progress, n.selected_text, n.comment "
+                "FROM creation_annotation n JOIN activity a ON a.id = n.activity_id "
+                "WHERE a.type = 'creation' AND a.status = 'completed' "
+                "ORDER BY n.created_at DESC, n.id DESC LIMIT ?",
+                (limit,),
+            )
+            rows = await cursor.fetchall()
+        references: list[tuple[str, str, str]] = []
+        for row in rows:
+            result = json.loads(row["progress"]).get("result")
+            if not isinstance(result, dict):
+                continue
+            title = cast(dict[str, object], result).get("title")
+            if isinstance(title, str):
+                references.append((title, row["selected_text"], row["comment"]))
+        return references
+
+    async def insert_creation_annotation(
+        self,
+        activity_id: str,
+        selected_text: str,
+        selection_start: int,
+        selection_end: int,
+        comment: str,
+    ) -> CreationAnnotation:
+        annotation = CreationAnnotation(
+            id=str(uuid4()),
+            activity_id=activity_id,
+            selected_text=selected_text,
+            selection_start=selection_start,
+            selection_end=selection_end,
+            comment=comment,
+            created_at=time.time(),
+        )
+        async with self._operation() as should_commit:
+            await self._db.conn.execute(
+                "INSERT INTO creation_annotation (id, activity_id, selected_text, "
+                "selection_start, selection_end, comment, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (
+                    annotation.id,
+                    annotation.activity_id,
+                    annotation.selected_text,
+                    annotation.selection_start,
+                    annotation.selection_end,
+                    annotation.comment,
+                    annotation.created_at,
+                ),
+            )
+            if should_commit:
+                await self._db.conn.commit()
+        return annotation
+
     async def update(self, activity: Activity) -> None:
         if self._db.in_transaction:
             await self._db.conn.execute(
@@ -491,6 +565,18 @@ def _row_to_activity(row: aiosqlite.Row) -> Activity:
         progress=json.loads(row["progress"]),
         started_at=row["started_at"],
         ended_at=row["ended_at"],
+    )
+
+
+def _row_to_creation_annotation(row: aiosqlite.Row) -> CreationAnnotation:
+    return CreationAnnotation(
+        id=row["id"],
+        activity_id=row["activity_id"],
+        selected_text=row["selected_text"],
+        selection_start=row["selection_start"],
+        selection_end=row["selection_end"],
+        comment=row["comment"],
+        created_at=row["created_at"],
     )
 
 

@@ -58,17 +58,21 @@ class ReadingCompanion:
         behaviors: list[ReadingBehavior],
         mutter: bool,
         state: CurrentState,
+        *,
+        work_context: str = "",
     ) -> bool:
         """Run each selected behavior without changing trigger semantics."""
         question_succeeded = False
         if mutter:
-            await self.mutter(book_id, paragraph_index, text, state)
+            await self.mutter(book_id, paragraph_index, text, state, work_context)
         for behavior in behaviors:
             if behavior is ReadingBehavior.ASSOCIATE:
                 await self.associate(book_id, paragraph_index, text)
             else:
                 question_succeeded = (
-                    await self.question(book_id, paragraph_index, text, behavior, state)
+                    await self.question(
+                        book_id, paragraph_index, text, behavior, state, work_context
+                    )
                     or question_succeeded
                 )
         return question_succeeded
@@ -79,10 +83,11 @@ class ReadingCompanion:
         paragraph_index: int,
         text: str,
         state: CurrentState,
+        work_context: str = "",
     ) -> None:
         """Generate and publish one lightweight reading aside."""
         try:
-            system = build_system_prompt(self._canon, state)
+            system = build_system_prompt(self._canon, state) + work_context
             user = policy("reading", "companions.templates.mutter_text", str).format(
                 p0=text[:_READING_PROMPT_MAX_CHARS]
             )
@@ -129,11 +134,12 @@ class ReadingCompanion:
         text: str,
         behavior: ReadingBehavior,
         state: CurrentState,
+        work_context: str = "",
     ) -> bool:
         """Generate and publish one question behavior."""
         committed = False
         try:
-            system = build_system_prompt(self._canon, state)
+            system = build_system_prompt(self._canon, state) + work_context
             user = policy("reading", "companions.templates.question_text", str).format(
                 p0=text[:_READING_PROMPT_MAX_CHARS], p1=_QUESTION_USER_PROMPTS[behavior]
             )

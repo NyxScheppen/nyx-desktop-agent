@@ -1700,6 +1700,24 @@ _MIGRATIONS: list[tuple[int, list[str]]] = [
             "FROM event_log e WHERE e.id=turn_id AND e.type IN ('speak','ask'))",
         ],
     ),
+    (
+        65,
+        [
+            "ALTER TABLE books ADD COLUMN origin TEXT NOT NULL DEFAULT 'external' "
+            "CHECK (origin IN ('external', 'user'))",
+            """CREATE TABLE creation_annotation (
+                id TEXT PRIMARY KEY,
+                activity_id TEXT NOT NULL REFERENCES activity(id) ON DELETE CASCADE,
+                selected_text TEXT NOT NULL,
+                selection_start INTEGER NOT NULL,
+                selection_end INTEGER NOT NULL,
+                comment TEXT NOT NULL,
+                created_at DOUBLE PRECISION NOT NULL
+            )""",
+            "CREATE INDEX idx_creation_annotation_activity "
+            "ON creation_annotation(activity_id, created_at, id)",
+        ],
+    ),
 ]
 
 

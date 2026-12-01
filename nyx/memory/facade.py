@@ -1556,6 +1556,7 @@ class MemoryFacade:
         correlation_id: str,
         *,
         author: str = "",
+        source_owner: str = "external",
         profile: dict[str, object] | None = None,
         source_chunk_id: str | None = None,
     ) -> tuple[dict[str, object], list[dict[str, str]]]:
@@ -1580,7 +1581,11 @@ class MemoryFacade:
         }
         user = json.dumps(
             {
-                "source": {"name": source_name, "author": author},
+                "source": {
+                    "name": source_name,
+                    "author": author,
+                    "owner": source_owner,
+                },
                 "source_times": {
                     "published_at": policy(
                         "memory", "facade.copy.digest_source_block_text_3", str
@@ -1606,7 +1611,16 @@ class MemoryFacade:
             json_mode=True,
         )
         await self._evaluator.evaluate(output)
-        return _parse_source_digest(output.content, source_name, author)
+        parsed_profile, points = _parse_source_digest(
+            output.content, source_name, author
+        )
+        if source_owner == "user":
+            attribution = policy(
+                "memory", "facade.templates.user_work_knowledge_text", str
+            ).format(p0=source_name)
+            for point in points:
+                point["content"] = f"{attribution}\n{point['content']}"
+        return parsed_profile, points
 
     async def remember_activity(
         self, event: Event, consumer_id: str | None = None

@@ -210,6 +210,17 @@ class Activity:
 
 
 @dataclass
+class CreationAnnotation:
+    id: str
+    activity_id: str
+    selected_text: str
+    selection_start: int
+    selection_end: int
+    comment: str
+    created_at: float
+
+
+@dataclass
 class ActivityContext:
     """活动事实快照，供一次表达回合使用。
 
@@ -237,6 +248,9 @@ class AssignedTask:
 
 
 # ---- 陪读 ----
+BookOrigin = Literal["external", "user"]
+
+
 @dataclass
 class Book:  # 用户陪读的 EPUB 书
     id: str
@@ -247,6 +261,7 @@ class Book:  # 用户陪读的 EPUB 书
     total_paragraphs: int
     created_at: float
     updated_at: float
+    origin: BookOrigin = "external"
 
 
 ParagraphBlockKind = Literal["paragraph", "heading", "blockquote", "list_item", "pre"]
@@ -310,6 +325,7 @@ class BookListItem:  # 书架列表项（books LEFT JOIN reading_progress）
     total_paragraphs: int
     user_position: int  # 0 = 未读哨兵（COALESCE 派生，非落库值）
     last_read_at: float | None  # 未读 None
+    origin: BookOrigin = "external"
 
 
 @dataclass

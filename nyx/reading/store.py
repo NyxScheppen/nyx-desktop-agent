@@ -26,6 +26,7 @@ from nyx.types import (
     Book,
     BookListItem,
     Bookmark,
+    BookOrigin,
     BookSection,
     Paragraph,
     ParagraphBlock,
@@ -36,7 +37,7 @@ from nyx.types import (
 )
 
 _COLS = (
-    "id, title, author, filename, content_hash, total_paragraphs, "
+    "id, title, author, filename, content_hash, total_paragraphs, origin, "
     "created_at, updated_at"
 )
 
@@ -94,6 +95,7 @@ class ReadingStore:
         filename: str,
         content_hash: str,
         segments: list[Segment],
+        origin: BookOrigin = "external",
     ) -> tuple[Book, bool]:
         """原子导入一本新书；`content_hash` 已存在则返回 `(已有书, False)`。
 
@@ -112,11 +114,12 @@ class ReadingStore:
                 total_paragraphs=len(segments),
                 created_at=now,
                 updated_at=now,
+                origin=origin,
             )
             await self._db.conn.execute("BEGIN")
             try:
                 await self._db.conn.execute(
-                    f"INSERT INTO books ({_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    f"INSERT INTO books ({_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         book_id,
                         title,
@@ -124,6 +127,7 @@ class ReadingStore:
                         filename,
                         content_hash,
                         len(segments),
+                        origin,
                         now,
                         now,
                     ),
@@ -190,6 +194,7 @@ class ReadingStore:
         async with self._db.lock:
             cursor = await self._db.conn.execute(
                 "SELECT b.id, b.title, b.author, b.filename, b.total_paragraphs, "
+                "b.origin, "
                 "COALESCE(p.user_position, 0) AS user_position, "
                 "p.updated_at AS last_read_at "
                 "FROM books b LEFT JOIN reading_progress p ON p.book_id = b.id "
@@ -204,10 +209,11 @@ class ReadingStore:
         async with self._db.lock:
             cursor = await self._db.conn.execute(
                 "SELECT b.id, b.title, b.author, b.filename, b.content_hash, "
-                "b.total_paragraphs, b.created_at, b.updated_at "
+                "b.total_paragraphs, b.created_at, b.updated_at, b.origin "
                 "FROM books b LEFT JOIN reading_progress p ON p.book_id = b.id "
-                "WHERE p.book_id IS NULL OR p.read_count = 0 "
-                "OR p.nyx_position < b.total_paragraphs "
+                "WHERE b.origin = 'external' AND "
+                "(p.book_id IS NULL OR p.read_count = 0 "
+                "OR p.nyx_position < b.total_paragraphs) "
                 "ORDER BY b.created_at DESC"
             )
             rows = await cursor.fetchall()
@@ -687,6 +693,7 @@ def _row_to_book(row: aiosqlite.Row) -> Book:
         total_paragraphs=row["total_paragraphs"],
         created_at=row["created_at"],
         updated_at=row["updated_at"],
+        origin=row["origin"],
     )
 
 
@@ -699,6 +706,7 @@ def _row_to_list_item(row: aiosqlite.Row) -> BookListItem:
         total_paragraphs=row["total_paragraphs"],
         user_position=row["user_position"],
         last_read_at=row["last_read_at"],
+        origin=row["origin"],
     )
 
 

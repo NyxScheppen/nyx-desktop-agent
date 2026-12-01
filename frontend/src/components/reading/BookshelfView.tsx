@@ -6,7 +6,7 @@ import { captureScope, isScopeCurrent } from "../../api/characterScope";
 import { useReaderStore } from "../../stores/readerStore";
 import Panel from "../layout/Panel";
 
-// 书架：列出已导入书 + 「导入 EPUB」按钮；点书 openBook 进阅读页（06 §1）。
+// 书架：列出已导入读物和用户作品；点书 openBook 进阅读页。
 export default function BookshelfView({ onOpenBook }: { onOpenBook?: (id: string) => void }) {
   const books = useReaderStore((s) => s.books);
   const booksError = useReaderStore((s) => s.booksError);
@@ -51,7 +51,7 @@ export default function BookshelfView({ onOpenBook }: { onOpenBook?: (id: string
         <input
           ref={fileRef}
           type="file"
-          accept=".epub"
+          accept={[".epub", ...readingPolicy.text_work.extensions].join(",")}
           hidden
           onChange={(e) => {
             const f = e.target.files?.[0];
@@ -83,7 +83,8 @@ export default function BookshelfView({ onOpenBook }: { onOpenBook?: (id: string
               >
                 <span className="panel-item__main">{b.title}</span>
                 <span className="panel-item__meta">
-                  {b.author} · {b.total_paragraphs} 段
+                  {b.origin === "user" ? readingPolicy.copy.BookshelfView.user_work_label : b.author}
+                  {(b.origin === "user" || b.author) && " · "}{b.total_paragraphs} 段
                   {b.user_position > 0 ? formatPolicyText(readingPolicy.templates.BookshelfView.text, { p0: b.user_position }) : readingPolicy.copy.BookshelfView.text_3}
                 </span>
               </button>

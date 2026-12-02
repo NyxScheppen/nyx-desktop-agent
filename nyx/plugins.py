@@ -10,6 +10,7 @@ from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, cast
 
+from nyx.activity import creation
 from nyx.activity.facade import ActivityFacade
 from nyx.activity.store import ActivityStore
 from nyx.behavior.service import BehaviorService
@@ -279,19 +280,34 @@ async def _build_tools(ctx: PluginContext) -> Mapping[str, object]:
     return {"tools": builder(ingest=ingest_web)}
 
 
+async def _creation_desire_context(
+    activities: ActivityStore, reading: ReadingStore
+) -> dict[str, list[dict[str, str]]]:
+    works = await creation.recent_works(activities)
+    return {
+        "recent_nyx_works": creation.describe_works(works),
+        "recent_reading": await creation.recent_reading(reading),
+    }
+
+
 async def _build_desire(ctx: PluginContext) -> Mapping[str, object]:
     memory = cast(MemoryFacade, ctx.get("memory"))
+    db = cast(Database, ctx.get("db"))
+    activities = ActivityStore(db)
     return {
         "desire": DesireFacade(
-            DesireStore(cast(Database, ctx.get("db"))),
+            DesireStore(db),
             cast(EventBus, ctx.get("bus")),
             cast(LlmClient, ctx.get("llm")),
             cast(Evaluator, ctx.get("evaluator")),
             cast(Config, ctx.get("config")).desire,
             memory.list_memories,
             cast(EmbedFn, ctx.get("embed")),
-            ActivityStore(cast(Database, ctx.get("db"))).list_exploration_history,
+            activities.list_exploration_history,
             canon=cast(str, ctx.get("canon")),
+            creation_context=partial(
+                _creation_desire_context, activities, ReadingStore(db),
+            ),
         )
     }
 
@@ -351,6 +367,9 @@ async def _build_activity(ctx: PluginContext) -> Mapping[str, object]:
             ),
             can_observe=partial(_observation_enabled, ctx),
             skill_store=cast(SkillStore, ctx.get("skills")),
+            recent_reading=partial(
+                creation.recent_reading, ReadingStore(cast(Database, ctx.get("db"))),
+            ),
         )
     }
     result["activity"].research = cast(ResearchService, ctx.get("research"))

@@ -233,6 +233,22 @@ class ReadingStore:
             rows = await cursor.fetchall()
             return [_row_to_paragraph(r) for r in rows]
 
+    async def recent_reading_excerpts(
+        self, limit: int, excerpt_chars: int
+    ) -> list[dict[str, str]]:
+        """Return the latest passage Nyx processed for each recently read book."""
+        async with self._operation():
+            cursor = await self._db.conn.execute(
+                "SELECT e.id, b.id AS book_id, b.title, b.author, b.origin, "
+                "substr(e.content, 1, ?) AS excerpt FROM books b "
+                "JOIN reading_evidence e ON e.id = ("
+                "SELECT r.id FROM reading_evidence r WHERE r.book_id=b.id "
+                "ORDER BY r.created_at DESC, r.id DESC LIMIT 1) "
+                "ORDER BY e.created_at DESC, e.id DESC LIMIT ?",
+                (excerpt_chars, limit),
+            )
+            return [dict(row) for row in await cursor.fetchall()]
+
     async def get_memory_state(self, book_id: str) -> dict[str, Any]:
         """Read one book's durable source-memory checkpoint."""
         async with self._db.lock:

@@ -1,4 +1,5 @@
 import asyncio
+import json
 import logging
 import time
 import uuid
@@ -82,6 +83,13 @@ def _creation_checkpoint(activity: Activity) -> dict[str, Any]:
         checkpoint = {}
     return {
         "style": checkpoint.get("style"),
+        "outline": checkpoint.get("outline"),
+        "development": checkpoint.get("development"),
+        "mode": checkpoint.get("mode"),
+        "parent_id": checkpoint.get("parent_id"),
+        "parent_title": checkpoint.get("parent_title"),
+        "reading_source": checkpoint.get("reading_source"),
+        "synopsis": checkpoint.get("synopsis"),
         "theme": checkpoint.get("theme"),
         "form": checkpoint.get("form"),
         "form_label": checkpoint.get("form_label"),
@@ -132,6 +140,7 @@ class ActivityFacade:
         fetch_source: Callable[..., Awaitable[dict[str, Any]]] | None = None,
         can_observe: Callable[[], bool] | None = None,
         skill_store: SkillStore,
+        recent_reading: Callable[[], Awaitable[list[dict[str, str]]]] | None = None,
     ) -> None:
         self._store = store
         self._bus = bus
@@ -144,6 +153,7 @@ class ActivityFacade:
         self._get_observation = get_observation
         self._can_observe = can_observe
         self._skill_store = skill_store
+        self._recent_reading = recent_reading
         self._config = config
         self._canon = canon
         self._read_reader_book = read_reader_book
@@ -828,109 +838,39 @@ class ActivityFacade:
     async def _run_creation(self, activity: Activity) -> dict[str, Any]:
         checkpoint = _creation_checkpoint(activity)
         if not checkpoint["llm_done"]:
-            if not checkpoint.get("theme") or not checkpoint.get("form"):
+            works = await _creation.recent_works(self._store)
+            if not checkpoint["outline"]:
+                fixed_theme = checkpoint["theme"]
+                fixed_form = checkpoint["form"]
+                candidates = _creation.describe_works(works)
+                readings = await self._recent_reading() if self._recent_reading else []
                 state = await self._get_state()
-                plan = await self._run_llm_activity(
+                proposed = await self._run_llm_activity(
                     activity,
                     "creation_plan",
-                    extra_context=_build_creation_plan_context(activity),
+                    extra_context=_build_creation_plan_context(
+                        activity,
+                        candidates,
+                        readings,
+                        fixed_theme=fixed_theme,
+                        fixed_form=fixed_form,
+                    ),
                     context_label=policy(
                         "activity", "creation.copy.run_creation_plan_text", str
                     ),
                     system=_build_creation_plan_system(self._canon, state),
                 )
-                theme, form_id = _parse_creation_plan(plan)
                 checkpoint.update(
-                    theme=theme,
-                    form=form_id,
-                    form_label=_creation_form(form_id)["label"],
+                    _parse_creation_plan(
+                        proposed,
+                        candidates,
+                        readings,
+                        fixed_theme=fixed_theme,
+                        fixed_form=fixed_form,
+                    )
                 )
                 await self._save_creation_checkpoint(activity, checkpoint)
-            theme = str(checkpoint["theme"])
-            form = _creation_form(str(checkpoint["form"]))
-            skill = await self._skill_store.for_execution(
-                activity.id,
-                form["skill"],
-                theme,
-                {"canon": self._canon},
-            )
-            checkpoint.update(
-                skill_name=skill.name,
-                skill_version=skill.version,
-                skill_snapshot_raw=skill_snapshot(skill),
-            )
-            await self._save_creation_checkpoint(activity, checkpoint)
-            recalled = await self._memory.search(theme)
-            references = [
-                memory
-                for memory in recalled
-                if memory.kind is MemoryKind.KNOWLEDGE
-                or (
-                    memory.kind is MemoryKind.ACTIVITY
-                    and ActivityType.CREATION.value in memory.topics
-                )
-            ][
-                : policy(
-                    "activity",
-                    "facade.parameters.run_creation_references_chars_or_items",
-                    int,
-                )
-            ]
-            if len(references) < policy(
-                "activity", "facade.parameters.run_creation_value_limit", int
-            ):
-                fresh_knowledge = await self._memory.list_memories(
-                    kind=MemoryKind.KNOWLEDGE,
-                    limit=policy(
-                        "activity", "facade.parameters.run_creation_limit", int
-                    ),
-                )
-                seen = {memory.id for memory in references}
-                references.extend(
-                    memory for memory in fresh_knowledge if memory.id not in seen
-                )
-                references = references[
-                    : policy(
-                        "activity",
-                        "facade.parameters.run_creation_references_chars_or_items_2",
-                        int,
-                    )
-                ]
-            obs = await self._get_observation()
-            state = await self._get_state()
-            annotation_limit = policy(
-                "activity",
-                "creation.parameters.annotation_reference_limit",
-                int,
-            )
-            context = _build_creation_context(
-                activity,
-                str(checkpoint["form_label"]),
-                references,
-                obs,
-                topic=theme,
-                annotations=await self._store.recent_creation_annotations(
-                    annotation_limit
-                ),
-            )
-            system = _build_creation_system(
-                self._canon,
-                state,
-                skill.system_fragment,
-            )
-            result = await self._run_llm_activity(
-                activity,
-                "creation",
-                extra_context=context,
-                context_label=policy(
-                    "activity", "facade.copy.run_creation_text_3", str
-                ),
-                system=system,
-            )
-            checkpoint["title"] = str(result["title"])
-            checkpoint["content"] = str(result["content"])
-            checkpoint["llm_done"] = True
-            await self._save_creation_checkpoint(activity, checkpoint)
+            await self._write_creation_draft(activity, checkpoint, works)
         title = str(checkpoint["title"])
         content = str(checkpoint["content"])
         write_path = _creation_output_path(title, activity.id)
@@ -953,6 +893,7 @@ class ActivityFacade:
             checkpoint["file_written"] = True
             await self._save_creation_checkpoint(activity, checkpoint)
         path_value = str(checkpoint["path"])
+        source = checkpoint["reading_source"]
         return {
             "title": title,
             "content": content,
@@ -962,6 +903,20 @@ class ActivityFacade:
             "form_label": checkpoint.get("form_label"),
             "skill_name": checkpoint.get("skill_name"),
             "skill_version": checkpoint.get("skill_version"),
+            "mode": checkpoint["mode"],
+            "outline": checkpoint["outline"],
+            "development": checkpoint["development"],
+            "synopsis": checkpoint["synopsis"],
+            "parent_id": checkpoint["parent_id"],
+            "parent_title": checkpoint["parent_title"],
+            "reading_source": (
+                {
+                    key: source[key]
+                    for key in ("id", "book_id", "title", "author", "origin")
+                }
+                if source is not None
+                else None
+            ),
             "tools": [
                 {
                     "name": "file_io",
@@ -973,6 +928,146 @@ class ActivityFacade:
                 }
             ],
         }
+
+    async def _write_creation_draft(
+        self, activity: Activity, checkpoint: dict[str, Any], works: list[Activity]
+    ) -> None:
+        theme = str(checkpoint["theme"])
+        form = _creation_form(str(checkpoint["form"]))
+        skill = await self._skill_store.for_execution(
+            activity.id,
+            form["skill"],
+            theme,
+            {"canon": self._canon},
+        )
+        checkpoint.update(
+            skill_name=skill.name,
+            skill_version=skill.version,
+            skill_snapshot_raw=skill_snapshot(skill),
+        )
+        await self._save_creation_checkpoint(activity, checkpoint)
+
+        parent_id = checkpoint["parent_id"]
+        parent = None
+        annotation_limit = policy(
+            "activity", "creation.parameters.annotation_reference_limit", int
+        )
+        if parent_id is not None:
+            parent_activity = await self._store.get(parent_id)
+            parent = _creation.completed_work(parent_activity)
+            if parent is None:
+                raise ValueError(
+                    policy("activity", "creation.copy.missing_parent_text", str)
+                )
+            notes = await self._store.list_creation_annotations(parent_id)
+            annotations = [
+                (str(parent["title"]), note.selected_text, note.comment)
+                for note in reversed(notes[-annotation_limit:])
+            ]
+        else:
+            annotations = await self._store.recent_creation_annotations(
+                annotation_limit
+            )
+        references = [
+            memory
+            for memory in await self._memory.search(theme)
+            if memory.kind is MemoryKind.KNOWLEDGE
+        ][
+            : policy(
+                "activity",
+                "creation.parameters.build_creation_context_refs_chars_or_items",
+                int,
+            )
+        ]
+        plan = {
+            field: checkpoint[field]
+            for field in (
+                "mode",
+                "theme",
+                "outline",
+                "development",
+                "parent_id",
+                "parent_title",
+                "reading_source",
+            )
+        }
+        context = _build_creation_context(
+            activity,
+            str(checkpoint["form_label"]),
+            references,
+            await self._get_observation(),
+            plan=plan,
+            parent=parent,
+            annotations=annotations,
+        )
+        system = _build_creation_system(
+            self._canon, await self._get_state(), skill.system_fragment
+        )
+        comparison = _creation.describe_works(works, include_excerpts=True)
+        known_bodies = {
+            _creation.normalized_body(str(work["content"]))
+            for item in works
+            if (work := _creation.completed_work(item)) is not None
+        }
+        if parent is not None:
+            known_bodies.add(_creation.normalized_body(str(parent["content"])))
+
+        feedback = ""
+        attempts = policy("activity", "creation.parameters.draft_attempts", int)
+        for _ in range(attempts):
+            prompt = context
+            if feedback:
+                prompt += "\n\n" + policy(
+                    "activity", "creation.templates.creation_review_feedback_text", str
+                ).format(p0=feedback)
+            draft = await self._run_llm_activity(
+                activity,
+                "creation",
+                extra_context=prompt,
+                system=system,
+                context_label=policy(
+                    "activity", "facade.copy.run_creation_text_3", str
+                ),
+            )
+            if _creation.normalized_body(draft["content"]) in known_bodies:
+                feedback = policy("activity", "creation.copy.duplicate_draft_text", str)
+                continue
+            review = await self._run_llm_activity(
+                activity,
+                "creation_review",
+                extra_context=json.dumps(
+                    {
+                        "plan": plan,
+                        "draft": draft,
+                        "parent_content": parent["content"]
+                        if parent is not None
+                        else None,
+                        "recent_nyx_works": comparison,
+                    },
+                    ensure_ascii=False,
+                ),
+                context_label=policy(
+                    "activity", "creation.copy.run_creation_review_text", str
+                ),
+                system=policy(
+                    "activity", "creation.parameters.review_system_text", str
+                ),
+            )
+            accepted, feedback, synopsis = _creation.parse_creation_review(review)
+            if accepted:
+                checkpoint.update(
+                    title=draft["title"],
+                    content=draft["content"],
+                    synopsis=synopsis,
+                    llm_done=True,
+                )
+                await self._save_creation_checkpoint(activity, checkpoint)
+                return
+        raise ValueError(
+            policy("activity", "creation.copy.draft_rejected_text", str).format(
+                p0=feedback,
+            )
+        )
 
     async def _save_creation_checkpoint(
         self, activity: Activity, checkpoint: dict[str, Any]

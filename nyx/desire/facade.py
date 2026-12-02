@@ -3,7 +3,12 @@ import logging
 
 from nyx.config import DesireConfig
 from nyx.db import Database
-from nyx.desire.lifecycle import DesireLifecycle, ListExplorations, ListMemories
+from nyx.desire.lifecycle import (
+    CreationContext,
+    DesireLifecycle,
+    ListExplorations,
+    ListMemories,
+)
 from nyx.desire.store import DesireStore, normalize_name
 from nyx.desire.value import action_priority
 from nyx.enums import EventType
@@ -45,6 +50,7 @@ class DesireFacade:
         list_explorations: ListExplorations | None = None,
         *,
         canon: str = "",
+        creation_context: CreationContext | None = None,
     ) -> None:
         self._store = store
         self._config = config
@@ -53,7 +59,7 @@ class DesireFacade:
         self._long_term_lock = asyncio.Lock()
         self._lifecycle = DesireLifecycle(
             store, bus, llm, evaluator, config, list_memories, embed,
-            list_explorations, canon=canon,
+            list_explorations, canon=canon, creation_context=creation_context,
         )
 
     @property

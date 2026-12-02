@@ -42,6 +42,8 @@ ACTUAL_EVAL_PROMPT = "仅正式运行可见的评估提示词"
 
 
 class BrowserModel(CONTINUITY["Model"]):
+    pause_revision: asyncio.Event | None = None
+
     async def complete(self, messages, **kwargs):
         output = await super().complete(messages, **kwargs)
         kind = kwargs["output_type"]
@@ -52,9 +54,61 @@ class BrowserModel(CONTINUITY["Model"]):
                 "points": [{"topic": "灯塔", "content": "叙述者推开了虚构的门。"}],
             })
         elif kind == "creation_plan":
-            output.content = json.dumps({"theme": "灯塔", "form": "essay"})
+            prompt = messages[-1]["content"]
+            materials = json.loads(prompt.rsplit("约束：\n", 1)[1])
+            revision = "修订旧作" in prompt
+            reading = next(
+                item for item in materials["recent_reading"]
+                if item["title"] == "我的灯塔"
+            )
+            assert reading["origin"] == "user"
+            assert "我推开了虚构的门。" in reading["excerpt"]
+            assert "works-fixture" in {
+                item["id"] for item in materials["recent_nyx_works"]
+            }
+            output.content = json.dumps({
+                "mode": "revise" if revision else "new",
+                "theme": "灯塔改稿" if revision else "灯塔",
+                "form": "essay",
+                "outline": "推门进灯塔；发现停电；用手动摇柄重新照亮航道。",
+                "development": "让守塔人亲手恢复照明。",
+                "parent_id": "works-fixture" if revision else None,
+                "reading_id": reading["id"],
+            })
         elif kind == "creation":
-            output.content = json.dumps({"title": "新作", "content": "灯塔又亮了。"})
+            prompt = messages[-1]["content"]
+            assert "让守塔人亲手恢复照明。" in prompt
+            revision = '"mode": "revise"' in prompt
+            if revision and self.pause_revision is not None:
+                self.pause_revision.set()
+                await asyncio.Future()
+            if "上一稿需要解决的问题" not in prompt:
+                content = (
+                    "灯✨亮了！\n我走近灯塔。"
+                    if not revision
+                    else "灯到五点亮了。我走近灯塔。"
+                )
+                output.content = json.dumps({
+                    "title": "换个题目的重复稿", "content": content,
+                })
+            else:
+                output.content = json.dumps({
+                    "title": "修订稿" if revision else "新作",
+                    "content": (
+                        "风刮断电线。守塔人借旧作里那盏灯找到手摇柄，把灯转向返航的船。"
+                        if revision else
+                        "我推开灯塔门，灯已经灭了。我摇动生锈的把手，替迷航的船找回入口。"
+                    ),
+                })
+        elif kind == "creation_review":
+            prompt = messages[-1]["content"]
+            payload = json.loads(prompt.split("创作提交检查：\n", 1)[1])
+            repeated = payload["draft"]["title"] == "换个题目的重复稿"
+            output.content = json.dumps({
+                "accepted": not repeated,
+                "reason": "只改了亮灯时间。" if repeated else "正文有实际行动。",
+                "synopsis": "" if repeated else "守塔人用手摇柄照亮航道。",
+            })
         return output
 
 
@@ -129,7 +183,58 @@ async def creative_works(page: Page, app, client, model) -> None:
     assert '"nyx_quote": "🙂"' in prompt
     assert '"user_comment": "好喜欢这束光"' in prompt
     assert "来源为用户原创作品《我的灯塔》" in prompt
-    print("PASS: upload, reading attribution, persisted Unicode annotation and creation feedback")
+    async def completed_creation(title):
+        candidates = await app.activity.get_results(activity_type=ActivityType.CREATION)
+        return next(
+            (item for item in candidates if item.progress["result"]["title"] == title),
+            None,
+        )
+
+    async def new_creation():
+        return await completed_creation("新作")
+
+    new = await SUPPORT["until"](new_creation)
+    assert new.progress["result"]["reading_source"]["origin"] == "user"
+    assert Path(new.progress["result"]["path"]).read_text(encoding="utf-8") == (
+        new.progress["result"]["content"]
+    )
+    assert len([call for call in model.calls if call[0] == "creation_review"]) == 1
+    assert await completed_creation("换个题目的重复稿") is None
+
+    model.pause_revision = asyncio.Event()
+    task = await app.activity.assign_creation_task("修订旧作《尼克斯的旧作》")
+    await asyncio.wait_for(model.pause_revision.wait(), timeout=10)
+    active = await store.get_latest_activity_for_task(task.id)
+    assert active is not None
+    plan_before = active.progress["creation"]
+    assert plan_before["mode"] == "revise" and plan_before["parent_id"] == old.id
+    assert plan_before["outline"] and not plan_before["llm_done"]
+    await app.activity.interrupt(active.id, EventType.USER_MESSAGE)
+    paused = await store.get(active.id)
+    assert paused is not None and paused.status is ActivityStatus.PAUSED
+    model.pause_revision = None
+    await app.activity.on_tick(TickType.SCHEDULE_BLOCK_START)
+
+    async def revised_creation():
+        return await completed_creation("修订稿")
+
+    revised = await SUPPORT["until"](revised_creation)
+    result = revised.progress["result"]
+    assert revised.id == active.id and result["parent_id"] == old.id
+    assert result["outline"] == plan_before["outline"]
+    assert result["skill_version"] == plan_before["skill_version"]
+    assert len([call for call in model.calls if call[0] == "creation_plan"]) == 2
+    assert len([call for call in model.calls if call[0] == "creation_review"]) == 3
+    assert await completed_creation("换个题目的重复稿") is None
+    unchanged = await store.get(old.id)
+    assert unchanged is not None and unchanged.progress == old.progress
+
+    await panel.get_by_role("button", name="← 返回书架").click()
+    await panel.get_by_role("button", name="修订稿", exact=False).click()
+    await panel.get_by_text("阅读灵感《我的灯塔》", exact=True).wait_for()
+    await panel.get_by_role("button", name="尼克斯的旧作", exact=True).click()
+    await panel.get_by_text("好喜欢这束光", exact=True).wait_for()
+    print("PASS: reading-grounded plans, duplicate rejection and revision resume")
 
 
 def free_port() -> int:

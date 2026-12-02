@@ -8,7 +8,7 @@ def parse_activity_result(raw: str, output_type: str) -> dict[str, Any]:
     """解析 LLM 活动结果并做最小结构校验。
 
     reading 需 {book, note}；creation 需 {title, content}；
-    creation_plan 需 {theme, form}。
+    创作规划和提交检查的其余字段由创作模块校验。
     缺键或顶层非对象时 fail-fast，避免活动完成后沉淀错误结构。
     """
     data: Any = json.loads(raw)
@@ -24,7 +24,9 @@ def parse_activity_result(raw: str, output_type: str) -> dict[str, Any]:
     elif output_type == "creation":
         required = ("title", "content")
     elif output_type == "creation_plan":
-        required = ("theme", "form")
+        required = ("theme", "form", "mode", "outline", "development")
+    elif output_type == "creation_review":
+        required = ("reason",)
     else:
         raise ValueError(
             policy(

@@ -104,6 +104,20 @@ export function formatCreationTheme(a: Activity): string | null {
   return typeof theme === "string" && theme.length > 0 ? theme : null;
 }
 
+export function creationParent(a: Activity) {
+  const { mode, parent_id, parent_title } = creationResult(a);
+  if ((mode !== "continue" && mode !== "revise") ||
+      typeof parent_id !== "string" || typeof parent_title !== "string") return null;
+  return { mode, id: parent_id, title: parent_title };
+}
+
+export function creationReadingTitle(a: Activity): string | null {
+  const { reading_source } = creationResult(a);
+  if (typeof reading_source !== "object" || reading_source === null) return null;
+  const { title } = reading_source as Record<string, unknown>;
+  return typeof title === "string" && title.length > 0 ? title : null;
+}
+
 /** 已完成活动的落盘路径；当前读书与创作产出可带 path。 */
 export function formatOutputPath(a: Activity): string | null {
   if (a.status !== "completed") return null;

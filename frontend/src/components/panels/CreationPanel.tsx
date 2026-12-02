@@ -7,6 +7,8 @@ import { addCreationAnnotation, createBookTask, getCreationAnnotations, importBo
 import { captureScope, isScopeCurrent } from "../../api/characterScope";
 import {
   formatCreationForm,
+  creationParent,
+  creationReadingTitle,
   formatCreationTheme,
   formatOutputBody,
   formatOutputPath,
@@ -109,6 +111,9 @@ export default function CreationPanel() {
 
   const creations = results?.filter((activity) => activity.type === "creation") ?? null;
   const selected = creations?.find((activity) => activity.id === selectedId);
+  const parent = selected && creationParent(selected);
+  const parentIsLoaded = parent && creations?.some((activity) => activity.id === parent.id);
+  const readingTitle = selected && creationReadingTitle(selected);
 
   useEffect(() => {
     const generation = ++annotationGeneration.current;
@@ -212,6 +217,17 @@ export default function CreationPanel() {
           <span className="panel-badge">{frontendPolicy.copy.CreationPanel.creator_label}</span>
           {formatCreationForm(selected) !== null && <p className="panel-item__meta">{frontendPolicy.copy.CreationPanel.form}{formatCreationForm(selected)}</p>}
           {formatCreationTheme(selected) !== null && <p className="panel-item__meta">{frontendPolicy.copy.CreationPanel.theme}{formatCreationTheme(selected)}</p>}
+          {parent && (
+            <p className="panel-item__meta">
+              {parent.mode === "revise" ? copy.revises_work : copy.continues_work}{" "}
+              {parentIsLoaded ? (
+                <button type="button" className="reader-tool" onClick={() => setSelectedId(parent.id)}>
+                  {parent.title}
+                </button>
+              ) : parent.title}
+            </p>
+          )}
+          {readingTitle && <p className="panel-item__meta">{copy.reading_inspiration}《{readingTitle}》</p>}
           <p className="panel-item__meta">{frontendPolicy.copy.CreationPanel.p_2}{selected.id}</p>
           <div
             className="creation-record__body"

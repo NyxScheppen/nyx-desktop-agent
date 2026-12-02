@@ -68,6 +68,7 @@ def _build_desire_prompt(
     canon: str = "",
     memories: list[str] | None = None,
     initiative_evidence: str | None = None,
+    creation_context: dict[str, list[dict[str, str]]] | None = None,
 ) -> str:
     prompt = policy(
         "desire", "lifecycle.templates.build_desire_prompt_text", str
@@ -87,6 +88,10 @@ def _build_desire_prompt(
         }, ensure_ascii=False)
     if type_ is DesireType.CREATION:
         prompt += policy("desire", "lifecycle.parameters.creation_instruction", str)
+        if creation_context is not None:
+            prompt += policy(
+                "desire", "lifecycle.templates.creation_context", str
+            ).format(p0=json.dumps(creation_context, ensure_ascii=False))
     if type_ is DesireType.INTERACTION:
         prompt += policy("desire", "lifecycle.parameters.interaction_instruction", str)
         if initiative_evidence is not None:
@@ -132,6 +137,7 @@ def _parse_desire(
 
 ListMemories = Callable[[], Awaitable[list[Memory]]]
 ListExplorations = Callable[[], Awaitable[list[dict[str, Any]]]]
+CreationContext = Callable[[], Awaitable[dict[str, list[dict[str, str]]]]]
 
 
 def _subtopic_freshness(subtopic: str, memories: list[Memory]) -> float | None:
@@ -198,6 +204,7 @@ class DesireLifecycle:
         list_explorations: ListExplorations | None = None,
         *,
         canon: str = "",
+        creation_context: CreationContext | None = None,
     ) -> None:
         self._store = store
         self._bus = bus
@@ -208,6 +215,7 @@ class DesireLifecycle:
         self._embed = embed
         self._list_explorations = list_explorations
         self._canon = canon
+        self._creation_context = creation_context
         self._logger = logging.getLogger(__name__)
         self._eval_lock = asyncio.Lock()
 
@@ -406,6 +414,12 @@ class DesireLifecycle:
                         m.content[:chars] for m in memories
                         if seed in m.summary or seed in m.content
                     ][:limit]
+                creation_context = (
+                    await self._creation_context()
+                    if target.type is DesireType.CREATION
+                    and self._creation_context is not None
+                    else None
+                )
                 output = await self._llm.complete(
                     [
                         {"role": "system", "content": _DESIRE_SYSTEM},
@@ -415,6 +429,7 @@ class DesireLifecycle:
                                 target.type, seed, related_history, parent=parent,
                                 canon=self._canon, memories=related_memories,
                                 initiative_evidence=initiative_evidence,
+                                creation_context=creation_context,
                             ),
                         },
                     ],

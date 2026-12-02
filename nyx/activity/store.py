@@ -240,20 +240,20 @@ class ActivityStore:
         activity_type: ActivityType | None = None,
     ) -> list[Activity]:
         """List completed output activities newest first, with optional filtering."""
-        async with self._db.lock:
+        async with self._operation():
             if activity_type is None:
                 cursor = await self._db.conn.execute(
                     f"SELECT {_COLS} FROM activity "
                     "WHERE status = 'completed' AND type IN "
                     "('reading', 'free_exploration', 'creation') "
-                    "ORDER BY ended_at DESC LIMIT ? OFFSET ?",
+                    "ORDER BY ended_at DESC, id DESC LIMIT ? OFFSET ?",
                     (limit, offset),
                 )
             else:
                 cursor = await self._db.conn.execute(
                     f"SELECT {_COLS} FROM activity "
                     "WHERE status = 'completed' AND type = ? "
-                    "ORDER BY ended_at DESC LIMIT ? OFFSET ?",
+                    "ORDER BY ended_at DESC, id DESC LIMIT ? OFFSET ?",
                     (activity_type.value, limit, offset),
                 )
             rows = await cursor.fetchall()

@@ -14,6 +14,7 @@ from nyx.events.event import internal_event
 from nyx.llm.client import LlmClient
 from nyx.memory.facade import MemoryFacade, build_source_topic
 from nyx.policy import policy
+from nyx.reading.epub import is_copyright_section
 from nyx.reading.store import ReadingStore
 from nyx.types import Paragraph
 
@@ -97,17 +98,41 @@ class ReadingIntegration:
             if book is None:
                 return
             state = await self._store.get_memory_state(book_id)
+            skip_copyright = book.origin == "external"
+            raw_pending = state.get("pending")
+            pending = (
+                cast(dict[str, Any], raw_pending)
+                if isinstance(raw_pending, dict)
+                else None
+            )
+            if (
+                skip_copyright
+                and pending is not None
+                and pending.get("copyright_filtered") is not True
+                and await self._pending_includes_copyright(
+                    book_id, state.get("cursor"), pending.get("cursor")
+                )
+            ):
+                # Rebuild an unfinished pre-filter snapshot from the committed cursor.
+                state["pending"] = None
+                await self._store.update_memory_state(book_id, state)
             while True:
                 pending = state.get("pending")
                 if not isinstance(pending, dict):
                     block = await self._next_source_block(
-                        book_id, state, through_paragraph, flush
+                        book_id, state, through_paragraph, flush, skip_copyright
                     )
                     if block is None:
                         return
-                    text, cursor = block
+                    text, cursor, skipped_copyright = block
+                    if not text:
+                        state["cursor"] = cursor
+                        await self._store.update_memory_state(book_id, state)
+                        return
                     pending = {
                         "cursor": cursor,
+                        "copyright_filtered": skip_copyright,
+                        "skipped_copyright": skipped_copyright,
                         "source_text": text,
                         "source_name": book.title,
                         "author": book.author,
@@ -124,6 +149,18 @@ class ReadingIntegration:
                     cast(dict[str, Any], pending),
                     correlation_id or book_id,
                 )
+
+    async def _pending_includes_copyright(
+        self, book_id: str, start: object, end: object
+    ) -> bool:
+        if self._store is None or not isinstance(end, dict):
+            return False
+        first, _ = _source_cursor(start)
+        last, offset = _source_cursor(cast(dict[str, Any], end))
+        if offset == 0:
+            last -= 1
+        paragraphs = await self._store.list_paragraphs(book_id, first, last)
+        return any(is_copyright_section(paragraph.section) for paragraph in paragraphs)
 
     async def _commit_pending(
         self,
@@ -143,6 +180,8 @@ class ReadingIntegration:
                 str(pending.get("block_key", "")),
                 book_id=book_id,
                 location=f"{source_name} {pending.get('block_key', '')}",
+                # A prior similar block can still contain the removed text.
+                allow_semantic_match=pending.get("skipped_copyright") is not True,
             )
             if "knowledge" not in pending:
                 raw_profile = state.get("profile")
@@ -209,29 +248,28 @@ class ReadingIntegration:
         state: dict[str, Any],
         through_paragraph: int,
         flush: bool,
-    ) -> tuple[str, dict[str, int]] | None:
+        skip_copyright: bool,
+    ) -> tuple[str, dict[str, int], bool] | None:
         if self._store is None:
             return None
-        raw_cursor = state.get("cursor")
-        cursor = (
-            cast(dict[str, Any], raw_cursor) if isinstance(raw_cursor, dict) else {}
-        )
-        paragraph_index = max(1, _as_int(cursor.get("paragraph_index"), 1))
-        char_offset = max(0, _as_int(cursor.get("char_offset"), 0))
+        paragraph_index, char_offset = _source_cursor(state.get("cursor"))
         if paragraph_index > through_paragraph:
             return None
         paragraphs = await self._store.list_paragraphs(
             book_id, paragraph_index, through_paragraph
         )
-        text, next_paragraph, next_offset = _take_source_block(
-            paragraphs, paragraph_index, char_offset
+        text, next_paragraph, next_offset, skipped_copyright = _take_source_block(
+            paragraphs, paragraph_index, char_offset, skip_copyright
         )
-        if not text or (len(text) < _SOURCE_BLOCK_CHARS and not flush):
+        if text and len(text) < _SOURCE_BLOCK_CHARS and not flush:
             return None
-        return text, {
-            "paragraph_index": next_paragraph,
-            "char_offset": next_offset,
-        }
+        if not text and next_paragraph == paragraph_index:
+            return None
+        return (
+            text,
+            {"paragraph_index": next_paragraph, "char_offset": next_offset},
+            skipped_copyright,
+        )
 
     async def record(
         self, book_id: str, paragraph_index: int, content: str, source: str
@@ -338,16 +376,31 @@ def _as_int(value: object, default: int) -> int:
         return default
 
 
+def _source_cursor(value: object) -> tuple[int, int]:
+    cursor = cast(dict[str, Any], value) if isinstance(value, dict) else {}
+    return (
+        max(1, _as_int(cursor.get("paragraph_index"), 1)),
+        max(0, _as_int(cursor.get("char_offset"), 0)),
+    )
+
+
 def _take_source_block(
     paragraphs: list[Paragraph],
     paragraph_index: int,
     char_offset: int,
-) -> tuple[str, int, int]:
+    skip_copyright: bool,
+) -> tuple[str, int, int, bool]:
     parts: list[str] = []
     remaining = _SOURCE_BLOCK_CHARS
     next_paragraph = paragraph_index
     next_offset = char_offset
+    skipped_copyright = False
     for paragraph in paragraphs:
+        if skip_copyright and is_copyright_section(paragraph.section):
+            skipped_copyright = True
+            next_paragraph = paragraph.index + 1
+            next_offset = 0
+            continue
         offset = char_offset if paragraph.index == paragraph_index else 0
         source = paragraph.text[offset:]
         if parts and remaining > 0:
@@ -365,4 +418,4 @@ def _take_source_block(
         next_offset = 0
         if remaining == 0:
             break
-    return "".join(parts), next_paragraph, next_offset
+    return "".join(parts), next_paragraph, next_offset, skipped_copyright

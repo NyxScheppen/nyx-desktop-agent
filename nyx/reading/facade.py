@@ -24,7 +24,7 @@ from nyx.llm.client import LlmClient
 from nyx.memory.facade import MemoryFacade, build_source_topic
 from nyx.policy import policy
 from nyx.reading.companions import ReadingCompanion
-from nyx.reading.epub import parse_epub
+from nyx.reading.epub import is_copyright_section, parse_epub
 from nyx.reading.impulse import (
     MUTTER_COOLDOWN_SEC,
     MUTTER_RICHNESS_THRESHOLD,
@@ -411,7 +411,12 @@ class ReadingFacade:
         )
         if not paragraphs:
             return []
-        text = paragraphs[0].text
+        paragraph = paragraphs[0]
+        if is_copyright_section(paragraph.section):
+            book = await self._store.find_book(book_id)
+            if book is None or book.origin == "external":
+                return []
+        text = paragraph.text
         self._spawn_background(
             self._integration.sediment(book_id, paragraph_index, flush=False)
         )

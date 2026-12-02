@@ -2557,8 +2557,9 @@ class MemoryFacade:
         self, source_topic: str, source_name: str, content: str, block_key: str,
         *, book_id: str | None = None, location: str | None = None,
         created_ids: set[str] | None = None,
+        allow_semantic_match: bool = True,
     ) -> str | None:
-        """Record a bounded source block independently from extracted knowledge."""
+        """Record a source block with exact and optional semantic deduplication."""
         if not content.strip():
             return None
         if not source_topic or len(content) > _SOURCE_DIGEST_MAX_CHARS:
@@ -2580,7 +2581,7 @@ class MemoryFacade:
                         ),
                         source_topic,
                     )
-            if embedding is not None:
+            if embedding is not None and allow_semantic_match:
                 index = source_indexes.get(source_topic)
                 candidates = (
                     index.query(embedding, _PERSIST_SEMANTIC_CANDIDATE_K)

@@ -26,6 +26,7 @@
     "_MAX_UNCOMPRESSED_BYTES": 104857600,
     "front_matter": {
       "opening_chapter_pattern": "(?i)(?:(?:序章|楔子|第\\s*[一壹1１]\\s*章).*|(?:prologue|chapter\\s+(?:1|one|i))(?:[\\s：:、.．—-].*)?)",
+      "copyright_section_pattern": "(?i)(?:版[权權](?:[页頁]|信息|資訊)|copyright(?:\\s+(?:page|information))?|colophon)",
       "promotional_section_pattern": "(?i)(?:广告|图书广告|推广|宣传广告|图书推荐|编辑推荐|advertisements?|adverts?|promotions?)",
       "skip_text_patterns": [
         "(?:请|欢迎)?(?:扫码|扫描(?:下方)?二维码)(?:[，,\\s]*(?:关注(?:微信公众号|公众号)|加入(?:书友|读者)群|购买本书))?(?:[，,\\s]*(?:获取|领取|阅读|查看更多|了解更多)[^。！？!?\\n]*)?[。！!]?",

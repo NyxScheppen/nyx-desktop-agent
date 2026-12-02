@@ -39,6 +39,9 @@ _MAX_UNCOMPRESSED_BYTES = policy(
 _OPENING_CHAPTER_PATTERN = policy(
     "reading", "epub.front_matter.opening_chapter_pattern", re.Pattern[str]
 )
+_COPYRIGHT_SECTION_PATTERN = policy(
+    "reading", "epub.front_matter.copyright_section_pattern", re.Pattern[str]
+)
 _PROMOTIONAL_SECTION_PATTERN = policy(
     "reading", "epub.front_matter.promotional_section_pattern", re.Pattern[str]
 )
@@ -130,6 +133,12 @@ def parse_epub(data: bytes) -> EpubResult:
 
 def _section_title(section: BookSection | None) -> str:
     return section.title.rpartition(" / ")[2] if section is not None else ""
+
+
+def is_copyright_section(section: BookSection | None) -> bool:
+    """Identify publishing metadata from the EPUB section label."""
+    title = _section_title(section).strip()
+    return _COPYRIGHT_SECTION_PATTERN.fullmatch(title) is not None
 
 
 def _starts_body(segment: Segment) -> bool:

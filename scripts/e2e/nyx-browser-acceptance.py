@@ -30,13 +30,15 @@ from nyx.eval.acceptance import (  # noqa: E402
 )
 from nyx.policy import policy  # noqa: E402
 from nyx.timezone import USER_TIMEZONE  # noqa: E402
-from nyx.types import Activity  # noqa: E402
+from nyx.types import Activity, EvalRecord, LlmMessage  # noqa: E402
 
 CONTINUITY = runpy.run_path(
     str(Path(__file__).with_name("nyx-p5-companion-continuity-e2e.py"))
 )
 SUPPORT = CONTINUITY["support"]
 SANDBOX = runpy.run_path(str(Path(__file__).with_name("nyx-p5-sandbox-e2e.py")))
+ACTUAL_EVAL_CALL = "browser-actual-eval"
+ACTUAL_EVAL_PROMPT = "仅正式运行可见的评估提示词"
 
 
 class BrowserModel(CONTINUITY["Model"]):
@@ -178,8 +180,18 @@ async def simulate(page: Page, url: str, *, mobile: bool) -> None:
     await page.get_by_role("region", name="陪伴沙箱").get_by_role("button", name="发送").click()
     await page.get_by_text(message, exact=True).wait_for(timeout=60_000)
     await page.get_by_text(SANDBOX["REPLY"], exact=True).last.wait_for(timeout=60_000)
-    await page.get_by_role("tab", name="评估", exact=True).click()
-    await page.get_by_text("总 token", exact=True).wait_for()
+    await page.get_by_role("tab", name="沙箱评估", exact=True).click()
+    sandbox_eval = page.get_by_role("tabpanel", name="沙箱评估")
+    await sandbox_eval.get_by_text("总 token", exact=True).wait_for()
+    await sandbox_eval.locator(".eval-record").first.wait_for()
+    await sandbox_eval.get_by_role("searchbox").fill(ACTUAL_EVAL_CALL)
+    await sandbox_eval.get_by_text("没有匹配的调用记录", exact=True).wait_for()
+    await page.get_by_role("tab", name="实际评估").click()
+    actual_eval = page.get_by_role("tabpanel", name="实际评估")
+    await actual_eval.get_by_text("42（prompt 31 / completion 11）").wait_for()
+    await actual_eval.get_by_role("searchbox").fill(ACTUAL_EVAL_CALL)
+    await actual_eval.locator(".eval-record summary").click()
+    await actual_eval.get_by_text(ACTUAL_EVAL_PROMPT, exact=True).wait_for()
     await page.get_by_role("tab", name="陪伴沙箱", exact=True).click()
     await page.get_by_text(message, exact=True).wait_for()
 
@@ -469,8 +481,47 @@ async def personal_plans(desktop: Page, mobile: Page, app, model) -> None:
     await mobile.get_by_text("匹配日程共 1 条。", exact=False).wait_for()
     await mobile.get_by_text(f"「{title}」", exact=False).wait_for()
 
+    await mobile_view("日程与计划")
+    await mobile.get_by_role("button", name="今天", exact=True).click()
+    await mobile.get_by_role("button", name="下个月").click()
+    month_after = (next_month.replace(day=1) + timedelta(days=32)).replace(day=1)
+    repeat_start = month_after - timedelta(days=1)
+    repeat_end = month_after + timedelta(days=1)
+    repeated = "每天背单词"
+    await calendar_day(mobile, repeat_start).click()
+    await mobile.get_by_role("button", name="新增日程").click()
+    await mobile.get_by_label("事项").fill(repeated)
+    await mobile.get_by_label("开始时间").fill("19:00")
+    await mobile.get_by_label("结束时间").fill("19:30")
+    await mobile.get_by_role("combobox", name="重复", exact=True).select_option("daily")
+    await mobile.get_by_label("重复至（可选，含当天）").fill(repeat_end.date().isoformat())
+    await mobile.get_by_role("button", name="保存", exact=True).click()
+    await mobile.get_by_text(repeated, exact=True).wait_for()
+    await mobile.get_by_role("button", name="下个月").click()
+    mobile_item = mobile.locator("li").filter(has_text=repeated)
+    await mobile_item.get_by_role("button", name="标记完成").click()
+    await mobile_item.get_by_text("已完成", exact=True).wait_for()
+    await calendar_day(mobile, repeat_end).click()
+    await mobile_item.get_by_role("button", name="标记完成").wait_for()
+    await calendar_day(mobile, repeat_end + timedelta(days=1)).click()
+    await mobile.get_by_text("这一天还没有日程。", exact=True).wait_for()
+
+    await mobile_view(mobile_chat)
     await goal.get_by_role("button", name="标记完成").click()
     await goal.get_by_text("已完成", exact=True).wait_for()
+    await desktop.get_by_role("button", name="日程", exact=True).click()
+    await desktop.get_by_role("button", name="今天", exact=True).click()
+    for _ in range(2):
+        await desktop.get_by_role("button", name="下个月").click()
+    await calendar_day(desktop, month_after).click()
+    desktop_item = desktop.locator("li").filter(has_text=repeated)
+    await desktop_item.get_by_text("已完成", exact=True).wait_for()
+    await desktop_item.get_by_role("button", name="编辑整组").click()
+    assert await desktop.get_by_label("开始日期").input_value() == repeat_start.date().isoformat()
+    await desktop.get_by_role("button", name="取消", exact=True).click()
+    desktop.once("dialog", lambda dialog: dialog.accept())
+    await desktop_item.get_by_role("button", name="删除整组").click()
+    await desktop.get_by_text("这一天还没有日程。", exact=True).wait_for()
     await mobile_view("日程与计划")
     await mobile.get_by_role("button", name="目标", exact=True).click()
     await mobile.locator("li").filter(has_text="准备作品集").get_by_text(
@@ -517,6 +568,15 @@ async def main() -> None:
             async with SUPPORT["stream"](client) as queue:
                 for key in ("INITIAL", "CORRECTION"):
                     await CONTINUITY["main_chat"](app, client, queue, CONTINUITY[key])
+            await app.eval_store.insert(
+                EvalRecord(
+                    id=ACTUAL_EVAL_CALL, call_id=ACTUAL_EVAL_CALL, created_at=time.time(),
+                    module="expression", output_type="speak", model="host-fixture",
+                    correlation_id=ACTUAL_EVAL_CALL, ooc_keyword=1.0, ooc_embed=None,
+                    prompt_tokens=31, completion_tokens=11,
+                ),
+                [LlmMessage(role="user", content=ACTUAL_EVAL_PROMPT)],
+            )
             preview_config = Path(directory) / "vite-preview.mjs"
             preview_config.write_text("export default " + json.dumps({
                 "preview": {"proxy": {"/api": {
@@ -556,6 +616,7 @@ async def main() -> None:
                             "width": 390, "height": 844,
                         })
                         await simulate(mobile, url, mobile=True)
+                        print("PASS: separate actual and sandbox evaluation on desktop and mobile")
                         await branch_chat(mobile, mobile=True, existing=desktop_branch)
                         await reply_disposition(desktop, mobile, app, model)
                         await test_results(

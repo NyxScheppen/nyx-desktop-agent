@@ -1,18 +1,18 @@
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import evalPolicy from "../../../../nyx/settings/eval.json";
 import expressionPolicy from "../../../../nyx/settings/expression.json";
-import { ApiRequestError, getSandbox, sandboxAction, startSandbox, type SandboxSnapshot } from "../../api/client";
+import { ApiRequestError, getSandbox, getSandboxPrompt, sandboxAction, startSandbox, type SandboxSnapshot } from "../../api/client";
 import { ACTIVITY_STATUS_LABELS, ACTIVITY_TYPE_LABELS, DESIRE_TYPE_LABELS } from "../../lib/labels";
 import { formatPolicyText } from "../../lib/policy";
 import { formatClock, formatDateTime, localDateKey } from "../../lib/time";
 import type { ChatMessage } from "../../stores/chatStore";
 import MessageList from "../chat/MessageList";
-import EvalPanel from "./EvalPanel";
+import EvalPanel, { ActualEvalPanel } from "./EvalPanel";
 import TestResults from "./TestResults";
 import "./companionSimulation.css";
 
 const copy = evalPolicy.sandbox.copy;
-const reviewTabs = ["chat", "eval", "tests"] as const;
+const reviewTabs = ["chat", "eval", "actualEval", "tests"] as const;
 const stateTabs = ["activity", "memory", "reflection", "desire"] as const;
 export type ReviewTab = typeof reviewTabs[number];
 type StateTab = typeof stateTabs[number];
@@ -121,13 +121,14 @@ export default function CompanionSimulation({ mobile, initial = "chat" }: {
   useEffect(() => { setTab(initial); }, [initial]);
 
   const hasSession = snapshot !== null;
+  const sandboxActive = tab === "chat" || tab === "eval";
   useEffect(() => {
-    if (tab !== "tests" && !hasSession) void run(startSandbox);
+    if ((tab === "chat" || tab === "eval") && !hasSession) void run(startSandbox);
   }, [tab, hasSession]);
 
   const session = snapshot?.session;
   useEffect(() => {
-    if (!session || busy || tab === "tests" || error) return;
+    if (!session || busy || !sandboxActive || error) return;
     let read: AbortController | null = null;
     const timer = window.setInterval(() => {
       if (read || running.current || document.hidden) return;
@@ -145,7 +146,7 @@ export default function CompanionSimulation({ mobile, initial = "chat" }: {
       window.clearInterval(timer);
       read?.abort();
     };
-  }, [session, busy, tab, error]);
+  }, [session, busy, sandboxActive, error]);
 
   function send(command: Command) {
     if (!session || running.current) return;
@@ -172,7 +173,7 @@ export default function CompanionSimulation({ mobile, initial = "chat" }: {
         {copy[item]}
       </button>)}
     </div>
-    {tab !== "tests" && <div aria-live="polite" className="sandbox-feedback">
+    {sandboxActive && <div aria-live="polite" className="sandbox-feedback">
       {busy && <small>{snapshot ? copy.busy : copy.loading}</small>}
       {error && <p className="error-text">{error} <button type="button" disabled={busy}
         onClick={() => pending && session ? send(pending) : void run(startSandbox)}>{copy.retry}</button></p>}
@@ -218,7 +219,11 @@ export default function CompanionSimulation({ mobile, initial = "chat" }: {
       </section>
     </section>
     <div className="sandbox-report" id="review-pane-eval" role="tabpanel" aria-labelledby="review-tab-eval" hidden={tab !== "eval"}>
-      {tab === "eval" && snapshot && <EvalPanel key={snapshot.session} records={snapshot.eval} stats={snapshot.tokens} session={snapshot.session} />}
+      {tab === "eval" && snapshot && <EvalPanel key={snapshot.session} records={snapshot.eval} stats={snapshot.tokens}
+        fetchPrompt={(id) => getSandboxPrompt(snapshot.session, id)} />}
+    </div>
+    <div className="sandbox-report" id="review-pane-actualEval" role="tabpanel" aria-labelledby="review-tab-actualEval" hidden={tab !== "actualEval"}>
+      {tab === "actualEval" && <ActualEvalPanel />}
     </div>
     <div className="sandbox-report" id="review-pane-tests" role="tabpanel" aria-labelledby="review-tab-tests" hidden={tab !== "tests"}>
       {tab === "tests" && <TestResults />}

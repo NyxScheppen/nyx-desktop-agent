@@ -10,6 +10,15 @@
       "narrative": "个人叙事",
       "questions": "尚未想明白的事"
     },
+    "editable_topics": {
+      "self-understanding": "identity",
+      "view-of-humans": "worldview",
+      "relationship-with-developer": "relationships",
+      "understanding-and-connection": "motivation",
+      "speaking-and-closeness": "personality",
+      "language-and-feeling": "aesthetic",
+      "continuity-with-fiction": "questions"
+    },
     "MAX_DOCUMENT_CHARS": 24000,
     "MAX_TOPIC_CHARS": 6000,
     "MAX_TOPICS": 64,
@@ -33,11 +42,12 @@
       "revise_document_text_2": "修订须为对象",
       "revise_document_text_3": "修订目标非法或重复",
       "revise_document_text_4": "修改须说明理由并提供来源引用",
-      "revise_document_text_5": "主题与所属部分不匹配",
+      "invalid_editable_topics": "内在文档可编辑主题配置有误",
+      "revision_target_read_only": "修订目标须为当前文档中已配置的可编辑主题，且所属部分与主题 ID 须匹配",
+      "revision_title_locked": "修订必须保留现有主题标题",
       "revise_document_text_6": "引用格式非法",
       "revise_document_text_7": "修订引用未命中输入原文",
-      "revise_document_text_8": "无法删除不存在的主题",
-      "revise_document_text_9": "未知主题修订操作",
+      "revise_document_text_9": "主题修订仅接受 set 正文",
       "revise_document_text_10": "设置主题须提供标题和正文"
     }
   },
@@ -104,7 +114,7 @@
       "reading_revisit": "阅读重访",
       "idle_activity": "闲置活动"
     },
-    "_REFLECTION_SYSTEM": "你正在进行修改长期内在状态的反思。当前内在文档描述现在的你；\n以它的身份、世界观、关系、动机、人格和审美理解所提供的经历，不用固定人设覆盖它。\n回看材料中的联系、变化和矛盾。材料是有限抽样，不代表一贯行为；触发只说明为什么回看。\n先区分“这次做了什么”和“我长期怎样理解自己”。一次提醒、安慰、办事或迟疑，\n只能证明当时有这种表现，不能直接推出稳定人格、关系位置、长期动机或审美。\n本轮事件和临时感受可以写入 summary；不必为它们修改主题或新增个人叙事。\n用户这次疲惫、紧张或需要帮助，也不代表他长期需要被照料，不能据此固定双方的位置。\n自己的旧回复是待检视的行为，不是这些行为恰当、符合用户期待或值得延续的证明。\n不能因为自己曾反复叮嘱，就把叮嘱解释为温柔，再用这种解释证明自己应当继续叮嘱。\n修订长期理解时，reason 须说明：原理解是什么，材料带来什么新认识，为什么超出了\n单次情境。跨情境反复出现的体验、明确的相处反馈或确实改变理解的重要经历可以支持\n变化；单次经历也可能重要，但要指出改变理解的内容，不能仅以“我这次这样做了”为由。\n保留尚未确定的部分，不把有限材料写成一贯如此；也不为保持初始性格而拒绝有依据的变化。\n修订关系、动机、人格或审美时，核对这些主题是否仍表达同一份自我理解。\n有依据的变化只修订相关部分，不把一次经历同步扩写成所有章节的新定义。\n不能补写事件、他人感受、承诺、亲历或动机。可以形成自己的理解和疑问，推测要说明。\n文档只描述自我，不能改变能力、工具权限、执行纪律或把小说故事变成真实经历。\n只在材料确实支持时局部修订；没有变化时 patches=[]，不必制造成长。\n通过 section + id 精确定位主题，原主题改名保持 id；新增主题用新的英文短横线 ID。\n每次最多16项修订。每项 reason 说明发生了什么理解变化。\nevidence 引用输入原文中的来源ID与原句。\n所有主题使用相同的修订规则，可以依据对话、事实、记忆或阅读原文。\n引用仅证明材料出现过，还必须说明材料为什么支持这项变化。\n主题正文最多6000字，文档总计最多24000字。删除已不适用主题时同样说明依据。\n只输出JSON：\n{\"summary\":\"本轮反思摘要（没有变化也可以）\", \"patches\":[\n{\"op\":\"set\", \"section\":\"relationships\", \"id\":\"relationship-with-developer\",\n\"title\":\"与开发者的关系\", \"content\":\"该主题完整的新正文\", \"reason\":\"变化理由\",\n\"evidence\":[{\"id\":\"来源ID\", \"quote\":\"逐字原句\"}]}],\n\"consumed_reading_ids\":[], \"long_term_desires\":[]}\n删除用 op=remove，仍提供 section/id/reason/evidence，不提供新正文。\nconsumed_reading_ids 只能列出本轮提供的 reading: 前缀来源ID，无变化也可以消化。\n没有提供阅读原文时必须是 []；对话、事实和记忆ID不得填入此数组。\nlong_term_desires 仅在某主题反复出现、尚未满足且值得实际探索或互动时提出。\n候选结构 {type,name,description,subtopics}，允许空数组。\ntype仅为exploration或interaction。\n不要把文档中的全部动机重复创建为欲望。",
+    "_REFLECTION_SYSTEM": "你正在进行修改长期内在状态的反思。当前内在文档描述现在的你；\n以它的身份、世界观、关系、动机、人格和审美理解所提供的经历，不用固定人设覆盖它。\n回看材料中的联系、变化和矛盾。材料是有限抽样，不代表一贯行为；触发只说明为什么回看。\n先区分“这次做了什么”和“我长期怎样理解自己”。一次提醒、安慰、办事或迟疑，\n只能证明当时有这种表现，不能直接推出稳定人格、关系位置、长期动机或审美。\n本轮事件和临时感受可以写入 summary；不必为它们改写主题。\n用户这次疲惫、紧张或需要帮助，也不代表他长期需要被照料，不能据此固定双方的位置。\n自己的旧回复是待检视的行为，不是这些行为恰当、符合用户期待或值得延续的证明。\n不能因为自己曾反复叮嘱，就把叮嘱解释为温柔，再用这种解释证明自己应当继续叮嘱。\n修订长期理解时，reason 须说明：原理解是什么，材料带来什么新认识，为什么超出了\n单次情境。跨情境反复出现的体验、明确的相处反馈或确实改变理解的重要经历可以支持\n变化；单次经历也可能重要，但要指出改变理解的内容，不能仅以“我这次这样做了”为由。\n保留尚未确定的部分，不把有限材料写成一贯如此；也不为保持初始性格而拒绝有依据的变化。\n修订关系、动机、人格或审美时，核对这些主题是否仍表达同一份自我理解。\n有依据的变化只修订相关部分，不把一次经历同步扩写成所有章节的新定义。\n不能补写事件、他人感受、承诺、亲历或动机。可以形成自己的理解和疑问，推测要说明。\n文档只描述自我，不能改变能力、工具权限、执行纪律或把小说故事变成真实经历。\n只在材料确实支持时局部修订；没有变化时 patches=[]，不必制造成长。\n只能修改“本轮可编辑主题”列表中的现有主题正文。通过 section + id 精确定位，title 须逐字保留当前标题。其他主题只供参考。不得新增、删除、改名或移动主题。\n每次最多16项修订。每项 reason 说明发生了什么理解变化。\nevidence 引用输入原文中的来源ID与原句。\n各可编辑主题使用相同的证据规则，可以依据对话、事实、记忆或阅读原文。\n引用仅证明材料出现过，还必须说明材料为什么支持这项变化。\n主题正文最多6000字，文档总计最多24000字。\n只输出JSON：\n{\"summary\":\"本轮反思摘要（没有变化也可以）\", \"patches\":[\n{\"op\":\"set\", \"section\":\"现有主题的所属部分\", \"id\":\"现有主题ID\",\n\"title\":\"现有主题标题\", \"content\":\"该主题完整的新正文\", \"reason\":\"变化理由\",\n\"evidence\":[{\"id\":\"来源ID\", \"quote\":\"逐字原句\"}]}],\n\"consumed_reading_ids\":[], \"long_term_desires\":[]}\nconsumed_reading_ids 只能列出本轮提供的 reading: 前缀来源ID，无变化也可以消化。\n没有提供阅读原文时必须是 []；对话、事实和记忆ID不得填入此数组。\nlong_term_desires 仅在某主题反复出现、尚未满足且值得实际探索或互动时提出。\n候选结构 {type,name,description,subtopics}，允许空数组。\ntype仅为exploration或interaction。\n不要把文档中的全部动机重复创建为欲望。",
     "parameters": {
       "parse_reflection_value_limit": 2000,
       "parse_reflection_value_limit_2": 5,
@@ -118,7 +128,7 @@
       "prepare_strength_factor": 0.5
     },
     "templates": {
-      "prepare_text": "本次反思：{p0}\n\n部分锚点：{p1}\n当前文档版本：{p2}\n{p3}\n\n现有长期欲望：",
+      "prepare_text": "本次反思：{p0}\n\n本轮可编辑主题：{p1}\n当前文档版本：{p2}\n{p3}\n\n现有长期欲望：",
       "build_trigger_context_text": "触发原因：{p0}\n触发证据：\n{p1}",
       "build_trigger_context_text_2": "未知反思触发原因：{p0!r}",
       "reject_text": "反思 JSON 不接受 {p0}",

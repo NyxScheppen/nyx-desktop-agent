@@ -2,16 +2,25 @@
 
 import re
 from collections.abc import Mapping
-from dataclasses import asdict
+from dataclasses import replace
 from typing import Any, cast
 
-from nyx.policy import policy
+from nyx.policy import PolicyError, policy
 from nyx.types import InnerDocument, InnerTopic
 
 SECTIONS = policy("inner_life", "document.SECTIONS", dict[str, str])
 MAX_DOCUMENT_CHARS = policy("inner_life", "document.MAX_DOCUMENT_CHARS", int)
 MAX_TOPIC_CHARS = policy("inner_life", "document.MAX_TOPIC_CHARS", int)
 MAX_TOPICS = policy("inner_life", "document.MAX_TOPICS", int)
+_TOPIC_ID_PATTERN = re.compile(r"[a-z][a-z0-9-]{0,79}")
+_EDITABLE_TOPICS = policy("inner_life", "document.editable_topics", dict[str, str])
+if not _EDITABLE_TOPICS or any(
+    not _TOPIC_ID_PATTERN.fullmatch(topic_id) or section not in SECTIONS
+    for topic_id, section in _EDITABLE_TOPICS.items()
+):
+    raise PolicyError(
+        policy("inner_life", "document.copy.invalid_editable_topics", str)
+    )
 
 
 def validate_topics(topics: list[InnerTopic]) -> None:
@@ -26,7 +35,7 @@ def validate_topics(topics: list[InnerTopic]) -> None:
             raise ValueError(
                 policy("inner_life", "document.copy.validate_topics_text_3", str)
             )
-        if not re.fullmatch(r"[a-z][a-z0-9-]{0,79}", topic.id) or topic.id in seen:
+        if not _TOPIC_ID_PATTERN.fullmatch(topic.id) or topic.id in seen:
             raise ValueError(
                 policy("inner_life", "document.copy.validate_topics_text_4", str)
             )
@@ -89,6 +98,15 @@ def topics_from_data(data: Any) -> list[InnerTopic]:
     return topics
 
 
+def editable_topics(current: InnerDocument) -> dict[str, InnerTopic]:
+    """Return the configured topics present at their designated anchors."""
+    return {
+        topic.id: topic
+        for topic in current.topics
+        if _EDITABLE_TOPICS.get(topic.id) == topic.section
+    }
+
+
 def revise_document(
     current: InnerDocument,
     patches: Any,
@@ -102,7 +120,8 @@ def revise_document(
         raise ValueError(
             policy("inner_life", "document.copy.revise_document_text", str)
         )
-    topics = [InnerTopic(**asdict(t)) for t in current.topics]
+    topics = [replace(topic) for topic in current.topics]
+    editable = editable_topics(current)
     seen: set[str] = set()
     for raw in cast(list[Any], patches):
         if not isinstance(raw, dict):
@@ -121,6 +140,24 @@ def revise_document(
                 policy("inner_life", "document.copy.revise_document_text_3", str)
             )
         seen.add(identity)
+        existing = editable.get(identity)
+        if existing is None or existing.section != section:
+            raise ValueError(
+                policy("inner_life", "document.copy.revision_target_read_only", str)
+            )
+        if patch.get("op") != "set":
+            raise ValueError(
+                policy("inner_life", "document.copy.revise_document_text_9", str)
+            )
+        title, content = patch.get("title"), patch.get("content")
+        if not isinstance(title, str) or not isinstance(content, str):
+            raise ValueError(
+                policy("inner_life", "document.copy.revise_document_text_10", str)
+            )
+        if title != existing.title:
+            raise ValueError(
+                policy("inner_life", "document.copy.revision_title_locked", str)
+            )
         reason = patch.get("reason")
         refs = patch.get("evidence")
         if (
@@ -149,32 +186,8 @@ def revise_document(
                 raise ValueError(
                     policy("inner_life", "document.copy.revise_document_text_7", str)
                 )
-        existing = next((t for t in topics if t.id == identity), None)
-        if existing is not None and existing.section != section:
-            raise ValueError(
-                policy("inner_life", "document.copy.revise_document_text_5", str)
-            )
-        operation = patch.get("op")
-        if operation == "remove":
-            if existing is None:
-                raise ValueError(
-                    policy("inner_life", "document.copy.revise_document_text_8", str)
-                )
-            topics.remove(existing)
-        elif operation == "set":
-            title, content = patch.get("title"), patch.get("content")
-            if not isinstance(title, str) or not isinstance(content, str):
-                raise ValueError(
-                    policy("inner_life", "document.copy.revise_document_text_10", str)
-                )
-            updated = InnerTopic(section, identity, title.strip(), content.strip())
-            if existing is None:
-                topics.append(updated)
-            else:
-                topics[topics.index(existing)] = updated
-        else:
-            raise ValueError(
-                policy("inner_life", "document.copy.revise_document_text_9", str)
-            )
+        topics[current.topics.index(existing)] = replace(
+            existing, content=content.strip()
+        )
     validate_topics(topics)
     return InnerDocument(topics, current.revision + (topics != current.topics), now)

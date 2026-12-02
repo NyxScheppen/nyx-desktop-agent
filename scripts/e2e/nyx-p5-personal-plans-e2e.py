@@ -82,6 +82,16 @@ class Model(SUPPORT["Model"]):
     def calendar_call(self, rounds):
         phase = self.calendar_case["phase"]
         title = "蓝桉答辩彩排"
+        if phase == "repeat_create":
+            return {"name": "create_calendar_event", "args": {
+                "title": "背单词", "start": "2033-01-31T16:00",
+                "end": "2033-01-31T17:00", "remind": True,
+                "repeat_daily": True, "repeat_until": "2033-02-02",
+            }} if rounds == 1 else None
+        if phase == "repeat_lookup":
+            return {"name": "list_calendar_events", "args": {
+                "day": "2033-02-02",
+            }} if rounds == 1 else None
         if phase == "create" and rounds == 1:
             return {"name": "create_calendar_event", "args": {
                 "title": title, "start": "2033-01-08T14:00",
@@ -286,6 +296,96 @@ async def trajectory(folder, clock, model):
         print("PASS restart deduplication, progress reset and deletion", flush=True)
 
 
+async def recurring_calendar(folder, clock, real=None):
+    model = Model(real)
+    today = datetime(2033, 1, 31, 15, tzinfo=USER_TIMEZONE)
+    clock.now = today.timestamp()
+    async with SUPPORT["fixture"](folder, model, fast=True) as (app, client, _):
+        await calendar_turn(
+            app, client, model, "repeat_create",
+            "从1月31日开始，每天下午4点到5点背单词，日程重复至2月2日，并开启催促。",
+        )
+        stored, = (await client.get(PREFIX)).json()
+        assert stored["repeat_daily"] and stored["repeat_until"] == "2033-02-02"
+        assert "occurrence_day" not in stored
+        identity = stored["id"]
+        query = {"start": "2033-01-31", "end": "2033-02-04"}
+        events = (await client.get(PREFIX, params=query)).json()
+        assert [item["occurrence_day"] for item in events] == [
+            "2033-01-31", "2033-02-01", "2033-02-02",
+        ]
+        assert all(item["start"][11:16] == "16:00" for item in events)
+        assert all(item["series_start"] == stored["start"] for item in events)
+        await calendar_turn(
+            app, client, model, "repeat_lookup", "查询我2月2日的日程。",
+        )
+        assert any("2033-02-02T16:00" in entry["content"]
+                   for kind, _, entries in model.calls if kind == "reply"
+                   for entry in entries)
+
+        async def complete(day, version, completed, expected):
+            response = await client.patch(
+                f"{PREFIX}/{identity}/occurrences/{day}",
+                params={"version": version}, json={"completed": completed},
+            )
+            assert response.status_code == expected, response.text
+            return response.json()
+
+        version = stored["version"]
+        await complete("2033-02-03", version, True, 422)
+        marked = await complete("2033-02-01", version, True, 200)
+        await complete("2033-02-02", version, True, 409)
+        assert marked["completed"]
+        events = (await client.get(PREFIX, params=query)).json()
+        assert [item["completed"] for item in events] == [False, True, False]
+        last = await complete("2033-02-02", marked["version"], True, 200)
+        reopened = await complete("2033-02-02", last["version"], False, 200)
+        assert not reopened["completed"]
+        await put(client, str(uuid4()), {
+            "kind": "event", "title": "截止日过早", "start": "2033-02-02T16:00",
+            "end": "2033-02-02T17:00", "repeat_daily": True,
+            "repeat_until": "2033-02-01",
+        }, status=422)
+        open_id = str(uuid4())
+        open_series = await put(client, open_id, {
+            "kind": "event", "title": "每日拉伸", "start": "2033-01-31T21:00",
+            "end": "2033-01-31T21:30", "repeat_daily": True,
+        })
+        future = (await client.get(PREFIX, params={
+            "start": "2037-07-31", "end": "2037-08-01",
+        })).json()
+        assert len(future) == 1 and future[0]["id"] == open_id
+        assert future[0]["start"].startswith("2037-07-31T21:00")
+        removed = await client.delete(f"{PREFIX}/{open_id}",
+                                      params={"version": open_series["version"]})
+        assert removed.status_code == 204
+
+        grace = policy("initiative", "plans.event_grace_minutes", int)
+        clock.now = (today + timedelta(hours=1, minutes=grace + 1)).timestamp()
+        await assert_nudge(app, identity, "event", "背单词")
+        await tick(app)
+        assert len(await messages(app)) == 1
+
+    async with SUPPORT["fixture"](folder, model, fast=True) as (app, client, _):
+        await put(client, identity, {
+            "kind": "event", "title": "背单词", "start": "2033-01-31T15:55",
+            "end": "2033-01-31T17:00", "remind": True,
+            "repeat_daily": True, "repeat_until": "2033-02-02",
+        }, reopened["version"])
+        await tick(app)
+        assert len(await messages(app)) == 1
+        clock.now += SECONDS_PER_DAY
+        await tick(app)
+        assert len(await messages(app)) == 1
+        clock.now += SECONDS_PER_DAY
+        await assert_nudge(app, identity, "event", "背单词")
+        clock.now += SECONDS_PER_DAY
+        await tick(app)
+        assert len(await messages(app)) == 2
+    print("PASS recurring chat, cross-month expansion, per-day completion and nudges"
+          + (" with the configured model" if real else ""), flush=True)
+
+
 async def main(real_model):
     real = None
     if real_model:
@@ -302,6 +402,7 @@ async def main(real_model):
             clock.now = Clock.now
             await calendar_lookup(Path(directory) / "lookup", Model(real))
             await calendar_chat(Path(directory) / "chat", Model(real))
+            await recurring_calendar(Path(directory) / "recurring", clock, real)
 
 
 async def calendar_turn(app, client, model, phase, message, target=None):

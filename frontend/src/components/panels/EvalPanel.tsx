@@ -1,11 +1,15 @@
 import evalPolicy from "../../../../nyx/settings/eval.json";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { label, OUTPUT_TYPE_LABELS } from "../../lib/labels";
 import type { EvalRecord, EvalStats, LlmPromptMessage } from "../../types/api";
-import { getSandboxPrompt } from "../../api/client";
+import { getEvalHistory, getEvalPrompt, getEvalTotalTokens } from "../../api/client";
 import Panel from "../layout/Panel";
 
-function EvalRecordItem({ record, session }: { record: EvalRecord; session: string }) {
+const copy = evalPolicy.copy.EvalPanel;
+type FetchPrompt = (id: string) => Promise<LlmPromptMessage[] | null>;
+type EvalData = { records: EvalRecord[]; stats: EvalStats };
+
+function EvalRecordItem({ record, fetchPrompt }: { record: EvalRecord; fetchPrompt: FetchPrompt }) {
   const [prompt, setPrompt] = useState<LlmPromptMessage[] | null>();
   const [loading, setLoading] = useState(false);
   const [promptError, setPromptError] = useState<string>();
@@ -15,9 +19,9 @@ function EvalRecordItem({ record, session }: { record: EvalRecord; session: stri
     setLoading(true);
     setPromptError(undefined);
     try {
-      setPrompt(await getSandboxPrompt(session, record.id));
+      setPrompt(await fetchPrompt(record.id));
     } catch (error) {
-      setPromptError(error instanceof Error ? error.message : evalPolicy.sandbox.copy.unavailable);
+      setPromptError(error instanceof Error && error.message ? error.message : copy.unavailable);
     } finally {
       setLoading(false);
     }
@@ -71,10 +75,38 @@ function EvalRecordItem({ record, session }: { record: EvalRecord; session: stri
   );
 }
 
-// LLM 调用 / token 面板：总 token + 全部历史调用（类型 + OOC 分 + token）。
-export default function EvalPanel({ records, stats, session }: {
-  records: EvalRecord[]; stats: EvalStats; session: string;
-}) {
+export function ActualEvalPanel() {
+  const [data, setData] = useState<EvalData>();
+  const [error, setError] = useState<string>();
+  const [attempt, setAttempt] = useState(0);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    const { signal } = controller;
+    void Promise.all([getEvalHistory(signal), getEvalTotalTokens(signal)]).then(([records, stats]) => {
+      if (!signal.aborted) setData({ records, stats });
+    }).catch((problem: unknown) => {
+      if (signal.aborted) return;
+      setError(problem instanceof Error && problem.message ? problem.message : copy.unavailable);
+      controller.abort();
+    });
+    return () => controller.abort();
+  }, [attempt]);
+
+  if (data) return <EvalPanel {...data} fetchPrompt={getEvalPrompt} />;
+  return (
+    <Panel title={copy.title}>
+      {error ? <p role="alert" className="error-text">
+        {error} <button type="button" onClick={() => {
+          setError(undefined);
+          setAttempt((value) => value + 1);
+        }}>{evalPolicy.sandbox.copy.retry}</button>
+      </p> : <p role="status">{copy.loading}</p>}
+    </Panel>
+  );
+}
+
+export default function EvalPanel({ records, stats, fetchPrompt }: EvalData & { fetchPrompt: FetchPrompt }) {
   const [type, setType] = useState("");
   const [query, setQuery] = useState("");
   const [page, setPage] = useState(0);
@@ -110,7 +142,7 @@ export default function EvalPanel({ records, stats, session }: {
       ) : (
         <ul className="panel-list">
           {filtered.slice(currentPage * pageSize, (currentPage + 1) * pageSize).map((r) => (
-            <EvalRecordItem key={r.id} record={r} session={session} />
+            <EvalRecordItem key={r.id} record={r} fetchPrompt={fetchPrompt} />
           ))}
         </ul>
       )}

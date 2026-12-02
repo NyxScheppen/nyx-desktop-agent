@@ -11,6 +11,7 @@ import time
 import uuid
 from collections.abc import AsyncGenerator, Callable
 from dataclasses import asdict
+from datetime import date
 from pathlib import Path
 from typing import Annotated, Any, Literal, cast
 from urllib.parse import urlsplit
@@ -42,7 +43,7 @@ from nyx.expression.branches import (
 )
 from nyx.initiative import MAX_COOLDOWN, MIN_COOLDOWN
 from nyx.memory.facade import build_source_topic
-from nyx.planning import PlanConflict, PlanInput
+from nyx.planning import PlanConflict, PlanInput, calendar_day_bounds
 from nyx.policy import policy
 from nyx.reading.facade import (
     BookmarkNotFoundError,
@@ -200,6 +201,10 @@ class _SandboxChatPayload(_SandboxAdvancePayload):
     @classmethod
     def reject_blank_message(cls, value: str) -> str:
         return _ChatPayload.reject_blank_message(value)
+
+
+class _PlanCompletionPayload(BaseModel):
+    completed: bool
 
 
 class _InitiativeSettingsPayload(BaseModel):
@@ -740,9 +745,23 @@ def build_app(
         return item.result()
 
     @fast.get("/api/plans")
-    async def api_personal_plans() -> list[dict[str, object]]:
+    async def api_personal_plans(
+        start: date | None = None, end: date | None = None,
+    ) -> list[dict[str, object]]:
         assert app.initiative is not None
-        return [item.result() for item in await app.initiative.plans.list()]
+        plans = app.initiative.plans
+        if start is None and end is None:
+            return [item.result() for item in await plans.list()]
+        max_days = policy("initiative", "plans.calendar_window_days", int)
+        if start is None or end is None or not 0 < (end - start).days <= max_days:
+            raise HTTPException(422, policy(
+                "initiative", "plans.copy.invalid_calendar_window", str,
+            ))
+        lower, _ = calendar_day_bounds(start)
+        upper, _ = calendar_day_bounds(end)
+        return [item.result() for item in await plans.calendar_between(
+            lower, upper, include_goals=True,
+        )]
 
     @fast.put("/api/plans/{identity}")
     async def api_save_personal_plan(
@@ -756,6 +775,22 @@ def build_app(
             )
         except PlanConflict as error:
             raise HTTPException(409, str(error)) from error
+        return item.result()
+
+    @fast.patch("/api/plans/{identity}/occurrences/{day}")
+    async def api_complete_plan_occurrence(
+        identity: UUID, day: date, version: Annotated[int, Query(ge=1)],
+        payload: _PlanCompletionPayload,
+    ) -> dict[str, object]:
+        assert app.initiative is not None
+        try:
+            item = await app.initiative.plans.complete_occurrence(
+                str(identity), version, day, payload.completed,
+            )
+        except PlanConflict as error:
+            raise HTTPException(409, str(error)) from error
+        except ValueError as error:
+            raise HTTPException(422, str(error)) from error
         return item.result()
 
     @fast.delete("/api/plans/{identity}", status_code=204)

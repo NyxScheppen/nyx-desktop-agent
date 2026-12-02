@@ -18,11 +18,11 @@ from nyx.tools.tool_call_store import ToolCallStore
 from nyx.types import Tool
 
 
-def _day_bounds(day: str) -> tuple[float, float]:
+def _day(day: str) -> date:
     try:
         value = date.fromisoformat(day)
         if value.isoformat() == day:
-            return calendar_day_bounds(value)
+            return value
     except (ValueError, OverflowError, OSError):
         pass
     raise ValueError(policy("initiative", "calendar_tools.invalid_day", str))
@@ -42,10 +42,10 @@ def build_calendar_tools(service: Initiative) -> list[Tool]:
             after_start is not None and not math.isfinite(after_start)
         ):
             raise ValueError(policy("initiative", "calendar_tools.invalid_cursor", str))
-        items = await service.plans.list(events_only=True)
-        if day is not None:
-            bounds = _day_bounds(day)
-            items = [item for item in items if item.overlaps(*bounds)]
+        items = (
+            await service.plans.list(events_only=True) if day is None else
+            await service.plans.calendar_between(*calendar_day_bounds(_day(day)))
+        )
         if title is not None:
             needle = title.strip().casefold()
             items = [item for item in items if needle in item.title.casefold()]
@@ -107,6 +107,7 @@ def build_calendar_tools(service: Initiative) -> list[Tool]:
 
     async def create(
         title: str, start: str, end: str, remind: bool | None = None,
+        repeat_daily: bool | None = None, repeat_until: str | None = None,
     ) -> dict[str, object]:
         async def change(identity: str) -> PersonalPlan:
             fields: dict[str, object] = {
@@ -114,6 +115,10 @@ def build_calendar_tools(service: Initiative) -> list[Tool]:
             }
             if remind is not None:
                 fields["remind"] = remind
+            if repeat_daily is not None:
+                fields["repeat_daily"] = repeat_daily
+            if repeat_until is not None:
+                fields["repeat_until"] = _day(repeat_until)
             data = CalendarEventInput.model_validate(fields)
             return await service.plans.save(identity, data, None, time.time())
 
@@ -123,26 +128,51 @@ def build_calendar_tools(service: Initiative) -> list[Tool]:
         id: str, version: int, title: str | None = None,
         start: str | None = None, end: str | None = None,
         remind: bool | None = None, completed: bool | None = None,
+        repeat_daily: bool | None = None, repeat_until: str | None = None,
+        occurrence_day: str | None = None, whole_series: bool = False,
     ) -> dict[str, object]:
         async def change(_identity: str) -> PersonalPlan:
             item = await service.plans.calendar_event(id, version)
             values = {
                 "title": title, "start": start, "end": end,
                 "remind": remind, "completed": completed,
+                "repeat_daily": repeat_daily, "repeat_until": repeat_until,
             }
             updates: dict[str, object] = {
                 field: value for field, value in values.items() if value is not None
             }
+            if occurrence_day is not None:
+                if not whole_series and completed is not None and len(updates) == 1:
+                    return await service.plans.complete_occurrence(
+                        id, version, _day(occurrence_day), completed,
+                    )
+                raise ValueError(policy(
+                    "initiative", "calendar_tools.occurrence_completion_only", str,
+                ))
+            if item.repeat_daily and (not whole_series or completed is not None):
+                raise ValueError(policy(
+                    "initiative", "calendar_tools.series_scope_required", str,
+                ))
             if not updates:
                 raise ValueError(policy("initiative", "calendar_tools.no_change", str))
+            if repeat_until is not None:
+                updates["repeat_until"] = _day(repeat_until) if repeat_until else None
+            elif repeat_daily is False:
+                updates["repeat_until"] = None
             data = service.plans.calendar_edit(item, updates)
             return await service.plans.save(id, data, version, time.time())
 
         return await write("update", change)
 
-    async def delete(id: str, version: int) -> dict[str, object]:
+    async def delete(
+        id: str, version: int, whole_series: bool = False,
+    ) -> dict[str, object]:
         async def change(_identity: str) -> PersonalPlan:
             item = await service.plans.calendar_event(id, version)
+            if item.repeat_daily and not whole_series:
+                raise ValueError(policy(
+                    "initiative", "calendar_tools.series_scope_required", str,
+                ))
             await service.plans.remove(id, version)
             return item
 
@@ -168,13 +198,15 @@ def build_calendar_tools(service: Initiative) -> list[Tool]:
     text = {"type": "string"}
     boolean = {"type": "boolean"}
     identity = {"id": text, "version": {"type": "integer", "minimum": 1}}
-    event = {"title": text, "start": text, "end": text, "remind": boolean}
+    event = {"title": text, "start": text, "end": text, "remind": boolean,
+             "repeat_daily": boolean, "repeat_until": text}
     return [
         schema("list", {"day": text, "title": text}, [], list_events),
         schema("create", event, ["title", "start", "end"], create),
         schema(
-            "update", {**identity, **event, "completed": boolean},
+            "update", {**identity, **event, "completed": boolean,
+                       "occurrence_day": text, "whole_series": boolean},
             list(identity), update,
         ),
-        schema("delete", identity, list(identity), delete),
+        schema("delete", {**identity, "whole_series": boolean}, list(identity), delete),
     ]

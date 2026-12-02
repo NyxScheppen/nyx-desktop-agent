@@ -533,7 +533,9 @@
         "page": "匹配日程共 {count} 条。以下为第 {first} 至 {last} 条，时间为北京时间。",
         "next": " 后续日程从第 {number} 条开始，可回复‘下一页’继续查看。",
         "failed": "这次没能读取日程，请再试一次。",
-        "item": "{start} 至 {end}，「{title}」。{completed}{remind}",
+        "item": "{start} 至 {end}，「{title}」。{repeat}{completed}{remind}",
+        "repeat_daily": "每日重复。",
+        "repeat_until": "每日重复至 {day}（含当天）。",
         "completed": "已完成。",
         "remind": "已开启催促。"
       },

@@ -1718,6 +1718,17 @@ _MIGRATIONS: list[tuple[int, list[str]]] = [
             "ON creation_annotation(activity_id, created_at, id)",
         ],
     ),
+    (
+        66,
+        [
+            "ALTER TABLE personal_plan ADD COLUMN repeat_daily INTEGER "
+            "NOT NULL DEFAULT 0",
+            "ALTER TABLE personal_plan ADD COLUMN repeat_until TEXT",
+            "CREATE TABLE personal_plan_completion (plan_id TEXT NOT NULL "
+            "REFERENCES personal_plan(id) ON DELETE CASCADE, day TEXT NOT NULL, "
+            "PRIMARY KEY (plan_id, day))",
+        ],
+    ),
 ]
 
 

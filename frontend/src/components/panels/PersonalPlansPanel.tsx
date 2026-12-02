@@ -3,13 +3,14 @@ import frontendPolicy from "../../../../nyx/settings/frontend.json";
 import initiativePolicy from "../../../../nyx/settings/initiative.json";
 import { captureScope, isScopeCurrent } from "../../api/characterScope";
 import {
-  ApiRequestError, deletePersonalPlan, getPersonalPlans, savePersonalPlan,
+  ApiRequestError, completePlanOccurrence, deletePersonalPlan, getPersonalPlans, savePersonalPlan,
   type CalendarEvent, type PersonalPlan, type PlanInput,
 } from "../../api/client";
 import { formatDateTime, localDateKey } from "../../lib/time";
 import "./personalPlans.css";
 
 const copy = frontendPolicy.copy.PersonalPlans;
+const dailyLabel = frontendPolicy.copy.MobileSchedules.recurrence.daily;
 const limits = initiativePolicy.plans;
 const weekdays = frontendPolicy.frontend.time.WEEKDAYS;
 const mondayFirst = [...weekdays.slice(1), weekdays[0]];
@@ -36,14 +37,7 @@ function overlapsDay(event: CalendarEvent, day: string): boolean {
   return event.start < `${dateKey(tomorrow)}T00:00` && event.end > `${day}T00:00`;
 }
 
-function MonthCalendar({ day, events, disabled, onSelect }: {
-  day: string;
-  events: CalendarEvent[] | undefined;
-  disabled: boolean;
-  onSelect: (day: string) => void;
-}) {
-  const title = useId();
-  const today = localDateKey(new Date());
+function monthGrid(day: string) {
   const first = calendarDate(day);
   first.setUTCDate(1);
   const previous = new Date(first);
@@ -54,6 +48,23 @@ function MonthCalendar({ day, events, disabled, onSelect }: {
   last.setUTCDate(0);
   const leading = (first.getUTCDay() + mondayFirst.length - 1) % mondayFirst.length;
   const weekCount = Math.ceil((leading + last.getUTCDate()) / mondayFirst.length);
+  const start = new Date(first);
+  start.setUTCDate(1 - leading);
+  const end = new Date(start);
+  end.setUTCDate(start.getUTCDate() + weekCount * mondayFirst.length);
+  return { first, previous, next, start, end, weekCount };
+}
+
+function MonthCalendar({ day, grid, events, disabled, onSelect }: {
+  day: string;
+  grid: ReturnType<typeof monthGrid>;
+  events: CalendarEvent[] | undefined;
+  disabled: boolean;
+  onSelect: (day: string) => void;
+}) {
+  const title = useId();
+  const today = localDateKey(new Date());
+  const { first, previous, next, start, weekCount } = grid;
 
   return (
     <section className="personal-plans__calendar" aria-labelledby={title}>
@@ -75,8 +86,8 @@ function MonthCalendar({ day, events, disabled, onSelect }: {
           {Array.from({ length: weekCount }, (_, week) => (
             <tr key={week}>
               {mondayFirst.map((weekday, column) => {
-                const date = new Date(first);
-                date.setUTCDate(1 - leading + week * mondayFirst.length + column);
+                const date = new Date(start);
+                date.setUTCDate(start.getUTCDate() + week * mondayFirst.length + column);
                 const key = dateKey(date);
                 const scheduled = events?.some((event) => overlapsDay(event, key));
                 const label = dayFormat.format(date);
@@ -108,20 +119,27 @@ function eventTimeLabel(value: string, day: string): string {
 export default function PersonalPlansPanel() {
   const [tab, setTab] = useState<"events" | "goals">("events");
   const [day, setDay] = useState(() => localDateKey(new Date()));
-  const [items, setItems] = useState<PersonalPlan[] | null>(null);
+  const [snapshot, setSnapshot] = useState<{ key: string; items: PersonalPlan[] } | null>(null);
   const [draft, setDraft] = useState<Draft | null>(null);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [loadAttempt, setLoadAttempt] = useState(0);
   const mounted = useRef(false);
   const form = useRef<HTMLFormElement>(null);
+  const grid = monthGrid(day);
+  const windowStart = dateKey(grid.start);
+  const windowEnd = dateKey(grid.end);
+  const windowKey = `${windowStart}/${windowEnd}/${loadAttempt}`;
+  const items = snapshot?.key === windowKey ? snapshot.items : null;
 
   useEffect(() => {
     mounted.current = true;
     const scope = captureScope();
     const controller = new AbortController();
-    void getPersonalPlans(controller.signal).then((plans) => {
-      if (!controller.signal.aborted && isScopeCurrent(scope)) setItems(plans);
+    void getPersonalPlans(windowStart, windowEnd, controller.signal).then((plans) => {
+      if (!controller.signal.aborted && isScopeCurrent(scope)) {
+        setSnapshot({ key: windowKey, items: plans });
+      }
     }).catch(() => {
       if (!controller.signal.aborted && isScopeCurrent(scope)) setError(copy.load_error);
     });
@@ -129,7 +147,7 @@ export default function PersonalPlansPanel() {
       mounted.current = false;
       controller.abort();
     };
-  }, [loadAttempt]);
+  }, [windowEnd, windowKey, windowStart]);
 
   useEffect(() => {
     if (draft && form.current) {
@@ -137,7 +155,7 @@ export default function PersonalPlansPanel() {
     }
   }, [draft?.id]);
 
-  async function mutate(action: () => Promise<PersonalPlan | undefined>, id: string) {
+  async function mutate(action: () => Promise<PersonalPlan | void>) {
     if (busy) return;
     const scope = captureScope();
     const isCurrent = () => mounted.current && isScopeCurrent(scope);
@@ -146,24 +164,18 @@ export default function PersonalPlansPanel() {
     try {
       const saved = await action();
       if (!isCurrent()) return;
-      setItems((current) => {
-        const remaining = (current ?? []).filter((item) => item.id !== id);
-        return saved ? [...remaining, saved] : remaining;
-      });
-      if (saved?.kind === "event" && !overlapsDay(saved, day)) setDay(saved.start.slice(0, 10));
+      if (saved?.kind === "event" && !overlapsDay(saved, day) && (
+        !saved.repeat_daily || saved.start.slice(0, 10) > day
+        || (saved.repeat_until !== null && saved.repeat_until < day)
+      )) setDay(saved.start.slice(0, 10));
       setDraft(null);
+      setLoadAttempt((current) => current + 1);
     } catch (reason) {
       if (!isCurrent()) return;
       if (reason instanceof ApiRequestError && reason.status === 409) {
-        try {
-          const latest = await getPersonalPlans();
-          if (!isCurrent()) return;
-          setItems(latest);
-          setDraft(null);
-          setError(copy.conflict);
-        } catch {
-          if (isCurrent()) setError(copy.load_error);
-        }
+        setDraft(null);
+        setError(copy.conflict);
+        setLoadAttempt((current) => current + 1);
       } else {
         setError(copy.save_error);
       }
@@ -175,12 +187,18 @@ export default function PersonalPlansPanel() {
   function startEdit(item?: PersonalPlan) {
     setError("");
     if (item) {
-      setDraft({ id: item.id, version: item.version, data: item });
+      const data = item.kind === "event" && item.series_start && item.series_end
+        ? { ...item, start: item.series_start, end: item.series_end, completed: limits.completed_default }
+        : item;
+      setDraft({ id: item.id, version: item.version, data });
       return;
     }
     const base = { title: "", completed: limits.completed_default };
     const data: PlanInput = tab === "events"
-      ? { ...base, kind: "event", start: `${day}T`, end: `${day}T`, remind: limits.event_nudge_default }
+      ? {
+        ...base, kind: "event", start: `${day}T`, end: `${day}T`, remind: limits.event_nudge_default,
+        repeat_daily: limits.event_repeat_daily_default, repeat_until: null,
+      }
       : { ...base, kind: "short_goal", start: null, end: null, checkpoint: null, progress: "" };
     setDraft({ id: crypto.randomUUID(), data });
   }
@@ -197,6 +215,10 @@ export default function PersonalPlansPanel() {
       setError(limits.copy.invalid_interval);
       return;
     }
+    if (data.kind === "event" && data.repeat_until && data.repeat_until < data.start.slice(0, 10)) {
+      setError(limits.copy.invalid_repeat_until);
+      return;
+    }
     if (data.kind !== "event" && data.end) {
       if (!data.start) {
         setError(limits.copy.goal_start_required);
@@ -207,7 +229,7 @@ export default function PersonalPlansPanel() {
         return;
       }
     }
-    void mutate(() => savePersonalPlan(id, data, version), id);
+    void mutate(() => savePersonalPlan(id, data, version));
   }
 
   const events = items?.filter((item) => item.kind === "event")
@@ -220,6 +242,7 @@ export default function PersonalPlansPanel() {
   const [startDate, startTime] = data?.kind === "event" ? data.start.split("T") : [];
   const [endDate, endTime] = data?.kind === "event" ? data.end.split("T") : [];
   const agendaTitle = useId();
+  const repeatLabel = useId();
 
   return (
     <div className="personal-plans">
@@ -248,7 +271,8 @@ export default function PersonalPlansPanel() {
         </button>
         : <p role="status">{copy.loading}</p>)}
       {tab === "events" && (
-        <MonthCalendar day={day} events={events} disabled={busy || !!draft} onSelect={setDay} />
+        <MonthCalendar day={day} grid={grid} events={events} disabled={busy || !!draft}
+          onSelect={(selected) => { setDay(selected); setError(""); }} />
       )}
       <section className="personal-plans__agenda"
         aria-labelledby={tab === "events" ? agendaTitle : undefined}>
@@ -305,6 +329,27 @@ export default function PersonalPlansPanel() {
                       })} />
                   </label>
                 </div>
+                <label>
+                  <span id={repeatLabel}>{copy.repeat}</span>
+                  <select aria-labelledby={repeatLabel} value={data.repeat_daily ? "daily" : "once"} onChange={(event) => {
+                    const repeatDaily = event.target.value === "daily";
+                    setDraft({
+                      ...draft, data: { ...data, repeat_daily: repeatDaily,
+                        repeat_until: repeatDaily ? data.repeat_until : null },
+                    });
+                  }}>
+                    <option value="once">{copy.repeat_once}</option>
+                    <option value="daily">{dailyLabel}</option>
+                  </select>
+                </label>
+                {data.repeat_daily && (
+                  <label>{copy.repeat_until}
+                    <input type="date" value={data.repeat_until ?? ""} min={startDate || undefined}
+                      onChange={(event) => setDraft({
+                        ...draft, data: { ...data, repeat_until: event.target.value || null },
+                      })} />
+                  </label>
+                )}
                 <label className="personal-plans__check">
                   <input type="checkbox" checked={data.remind}
                     onChange={(event) => setDraft({
@@ -363,11 +408,15 @@ export default function PersonalPlansPanel() {
         <p className="personal-plans__empty">{tab === "events" ? copy.no_events : copy.no_goals}</p>
       )}
       <ul className="personal-plans__list">
-        {visible?.map((item) => (
-          <li key={item.id}>
+        {visible?.map((item) => {
+          const occurrenceDay = item.kind === "event" ? item.occurrence_day : undefined;
+          const repeats = item.kind === "event" && item.repeat_daily;
+          return (
+          <li key={occurrenceDay ? `${item.id}/${occurrenceDay}` : item.id}>
             <div className="personal-plans__heading">
               <strong>{item.title}</strong>
               {item.kind !== "event" && <span>{copy[item.kind]}</span>}
+              {repeats && <span>{dailyLabel}{item.repeat_until && <> {copy.repeat_until_prefix} <time dateTime={item.repeat_until}>{item.repeat_until}</time></>}</span>}
               {item.completed && <span>{copy.completed}</span>}
             </div>
             {item.kind === "event" ? (
@@ -394,25 +443,26 @@ export default function PersonalPlansPanel() {
               </>
             )}
             <div className="personal-plans__actions">
-              <button type="button" disabled={busy || !!draft} onClick={() => startEdit(item)}>{copy.edit}</button>
+              <button type="button" disabled={busy || !!draft} onClick={() => startEdit(item)}>
+                {repeats ? copy.edit_series : copy.edit}
+              </button>
               <button type="button" disabled={busy || !!draft}
                 onClick={() => void mutate(
-                  () => savePersonalPlan(item.id, { ...item, completed: !item.completed }, item.version),
-                  item.id,
+                  () => occurrenceDay
+                    ? completePlanOccurrence(item.id, item.version, occurrenceDay, !item.completed)
+                    : savePersonalPlan(item.id, { ...item, completed: !item.completed }, item.version),
                 )}>
                 {item.completed ? copy.reopen : copy.mark_complete}
               </button>
               <button type="button" disabled={busy || !!draft} onClick={() => {
-                if (window.confirm(copy.confirm_remove)) {
-                  void mutate(async () => {
-                    await deletePersonalPlan(item.id, item.version);
-                    return undefined;
-                  }, item.id);
+                if (window.confirm(repeats ? copy.confirm_remove_series : copy.confirm_remove)) {
+                  void mutate(() => deletePersonalPlan(item.id, item.version));
                 }
-              }}>{copy.remove}</button>
+              }}>{repeats ? copy.remove_series : copy.remove}</button>
             </div>
           </li>
-        ))}
+          );
+        })}
       </ul>
       </section>
     </div>

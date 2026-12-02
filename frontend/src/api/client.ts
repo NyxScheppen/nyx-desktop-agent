@@ -1,3 +1,4 @@
+import apiPolicy from "../../../nyx/settings/api.json";
 import frontendPolicy from "../../../nyx/settings/frontend.json";
 import runtimePolicy from "../../../nyx/settings/runtime.json";
 import { scopedRequest } from "./characterScope";
@@ -108,6 +109,29 @@ export type AcceptanceReport = {
 
 export function getAcceptanceReport(signal: AbortSignal): Promise<AcceptanceReport | null> {
   return request(BASE_URL + "/api/e2e-report", { signal, cache: "no-store" });
+}
+
+export async function getEvalHistory(signal: AbortSignal): Promise<EvalRecord[]> {
+  const limit = apiPolicy.routes.parameters.api_eval_recent_query_le;
+  const maxOffset = apiPolicy.routes._MAX_EVAL_OFFSET;
+  const records = new Map<string, EvalRecord>();
+  for (let offset = 0; offset <= maxOffset; offset += limit) {
+    const page = await request<EvalRecord[]>(
+      `${BASE_URL}/api/eval/recent?limit=${limit}&offset=${offset}`,
+      { signal, cache: "no-store" },
+    );
+    for (const record of page) records.set(record.id, record);
+    if (page.length < limit) break;
+  }
+  return Array.from(records.values());
+}
+
+export function getEvalTotalTokens(signal: AbortSignal): Promise<EvalStats> {
+  return request(BASE_URL + "/api/eval/total_tokens", { signal, cache: "no-store" });
+}
+
+export function getEvalPrompt(id: string): Promise<LlmPromptMessage[] | null> {
+  return request(`${BASE_URL}/api/eval/${encodeURIComponent(id)}/prompt`, { cache: "no-store" });
 }
 
 export type SandboxSnapshot = {
@@ -434,6 +458,8 @@ export type CalendarEvent = PlanFields & {
   start: string;
   end: string;
   remind: boolean;
+  repeat_daily: boolean;
+  repeat_until: string | null;
 };
 export type PersonalGoal = PlanFields & {
   kind: "short_goal" | "long_goal";
@@ -444,12 +470,16 @@ export type PersonalGoal = PlanFields & {
 };
 export type PlanInput = CalendarEvent | PersonalGoal;
 export type PersonalPlan = { id: string; version: number } & (
-  CalendarEvent | (PersonalGoal & { progress_updated_at: number })
+  (CalendarEvent & { occurrence_day?: string; series_start?: string; series_end?: string })
+  | (PersonalGoal & { progress_updated_at: number })
 );
 
 function planForLocalInputs(item: PersonalPlan): PersonalPlan {
   if (item.kind === "event") {
-    return { ...item, start: item.start.slice(0, 16), end: item.end.slice(0, 16) };
+    return {
+      ...item, start: item.start.slice(0, 16), end: item.end.slice(0, 16),
+      series_start: item.series_start?.slice(0, 16), series_end: item.series_end?.slice(0, 16),
+    };
   }
   return {
     ...item,
@@ -459,8 +489,11 @@ function planForLocalInputs(item: PersonalPlan): PersonalPlan {
   };
 }
 
-export async function getPersonalPlans(signal?: AbortSignal): Promise<PersonalPlan[]> {
-  const items = await request<PersonalPlan[]>(`${BASE_URL}/api/plans`, { signal });
+export async function getPersonalPlans(start: string, end: string, signal: AbortSignal): Promise<PersonalPlan[]> {
+  const query = new URLSearchParams({ start, end });
+  const items = await request<PersonalPlan[]>(`${BASE_URL}/api/plans?${query}`, {
+    signal, cache: "no-store",
+  });
   return items.map(planForLocalInputs);
 }
 
@@ -479,6 +512,16 @@ export async function savePersonalPlan(
 export async function deletePersonalPlan(id: string, version: number): Promise<void> {
   await checkedFetch(`${BASE_URL}/api/plans/${encodeURIComponent(id)}?version=${version}`, {
     method: "DELETE",
+  });
+}
+
+export async function completePlanOccurrence(
+  id: string, version: number, day: string, completed: boolean,
+): Promise<void> {
+  await checkedFetch(`${BASE_URL}/api/plans/${encodeURIComponent(id)}/occurrences/${encodeURIComponent(day)}?version=${version}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ completed }),
   });
 }
 

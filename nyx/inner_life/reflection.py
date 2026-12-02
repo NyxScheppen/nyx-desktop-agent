@@ -11,7 +11,7 @@ from nyx.config import DesireConfig
 from nyx.desire.facade import DesireFacade, LongTermSnapshot
 from nyx.enums import DesireType
 from nyx.eval.evaluator import Evaluator
-from nyx.inner_life.document import SECTIONS, render_document, revise_document
+from nyx.inner_life.document import editable_topics, render_document, revise_document
 from nyx.inner_life.store import InnerLifeStore
 from nyx.llm.client import LlmClient
 from nyx.memory.facade import MemoryFacade
@@ -247,10 +247,14 @@ class Reflection:
                     int,
                 )
             ]
+        anchors = [
+            {"section": topic.section, "id": topic.id, "title": topic.title}
+            for topic in editable_topics(current).values()
+        ]
         prompt = (
             policy("inner_life", "reflection.templates.prepare_text", str).format(
                 p0=_build_trigger_context(trigger),
-                p1=json.dumps(SECTIONS, ensure_ascii=False),
+                p1=json.dumps(anchors, ensure_ascii=False),
                 p2=current.revision,
                 p3=render_document(current),
             )

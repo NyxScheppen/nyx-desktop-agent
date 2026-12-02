@@ -29,7 +29,7 @@
 - `nyx/expression/facade.py`、`store.py`：表达门面、历史与等待。
 - `nyx/expression/branches.py`：回合切点、分支快照、分支上下文与并发提交。
 - `nyx/initiative.py`、`nyx/tools/initiative.py`：主动互动来源、定时事项和聊天工具。
-- `nyx/planning.py`：个人日程、目标进度、聊天资料及催促去重。
+- `nyx/planning.py`：个人日程、目标进度、聊天资料及催促去重。重复日程可每天固定时间出现，截止日可留空且设定时包含当天。按日期可提前查看或独立标记完成，编辑和删除作用于整组。
 - `nyx/expression/pipeline.py`、`tool_pipeline.py`：回复与工具执行图。
 - `nyx/expression/prompt.py`、`classifier.py`、`mutter.py`：上下文、分类与轻量表达。
 - `nyx/reading/companions.py`、`nyx/runtime.py`：读书互动与实际触发。

@@ -82,6 +82,10 @@ def calendar_list_facts(result: object) -> tuple[str, list[str]]:
     facts = [
         copy["item"].format(
             start=_text(row, "start"), end=_text(row, "end"), title=_text(row, "title"),
+            repeat=(
+                copy["repeat_until"].format(day=until)
+                if (until := _text(row, "repeat_until")) else copy["repeat_daily"]
+            ) if row.get("repeat_daily") else "",
             completed=copy["completed"] if row.get("completed") else "",
             remind=copy["remind"] if row.get("remind") else "",
         )

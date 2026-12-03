@@ -98,6 +98,7 @@
       "DESIRE_STATUS_LABELS": {
         "pending": "待定",
         "active": "进行中",
+        "awaiting_reply": "等待补答",
         "satisfied": "已满足",
         "expired": "已过期",
         "suppressed": "被抑制"

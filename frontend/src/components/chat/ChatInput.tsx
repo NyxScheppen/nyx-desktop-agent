@@ -37,6 +37,9 @@ export default function ChatInput({ showReplyHint = true, timeline, branch }: {
   const replyNotice = useChatStore((s) => s.replyNotice);
   const sendError = useChatStore((s) => s.sendError);
   const sendMessage = useChatStore((s) => s.sendMessage);
+  const replyTarget = useChatStore((s) => s.replyTargetId === null ? undefined
+    : s.messages.find((message) => message.attempt_id === s.replyTargetId));
+  const selectQuestion = useChatStore((s) => s.selectQuestion);
   const discussionMode = useChatStore((s) => s.discussionMode);
   const setDiscussionMode = useChatStore((s) => s.setDiscussionMode);
   const mainAnnotation = useChatStore((s) => s.annotationDraft);
@@ -46,6 +49,7 @@ export default function ChatInput({ showReplyHint = true, timeline, branch }: {
   const annotation = branch ? branch.annotation : mainAnnotation;
   const annotationField = useRef<HTMLTextAreaElement>(null);
   const picker = useRef<HTMLInputElement>(null);
+  const messageField = useRef<HTMLInputElement>(null);
   const [photo, setPhoto] = useState<PhotoDraft>();
   const [preview, setPreview] = useState<string>();
   const [photoError, setPhotoError] = useState("");
@@ -61,6 +65,10 @@ export default function ChatInput({ showReplyHint = true, timeline, branch }: {
   useEffect(() => {
     if (annotation?.reply_event_id) annotationField.current?.focus();
   }, [annotation?.reply_event_id, annotation?.quote]);
+
+  useEffect(() => {
+    if (!branch && replyTarget) messageField.current?.focus();
+  }, [branch, replyTarget?.attempt_id]);
 
   useEffect(() => {
     setPhoto(undefined);
@@ -119,6 +127,15 @@ export default function ChatInput({ showReplyHint = true, timeline, branch }: {
         </select>
       </label>
       {timeline}</div>
+      {!branch && replyTarget && !annotation && (
+        <div className="chat-input__annotation">
+          <span>{frontendPolicy.copy.ChatInput.reply_target}</span>
+          <button type="button" onClick={() => selectQuestion(null)}>
+            {frontendPolicy.copy.ChatInput.cancel_reply_target}
+          </button>
+          <blockquote>{replyTarget.content}</blockquote>
+        </div>
+      )}
       {annotation && (
         <div className="chat-input__annotation">
           <blockquote>{annotation.quote}</blockquote>
@@ -161,6 +178,7 @@ export default function ChatInput({ showReplyHint = true, timeline, branch }: {
         </svg>
       </button>
       <input
+        ref={messageField}
         className="chat-input__field"
         aria-label={branch ? expressionPolicy.conversation_branches.copy.placeholder : undefined}
         value={text}

@@ -3,7 +3,7 @@ import frontendPolicy from "../../../../nyx/settings/frontend.json";
 import { useEffect, useRef, useState } from "react";
 import ChatPhotoImage, { PhotoDialog } from "./ChatPhotoImage";
 import { useTypewriter } from "../../hooks/useTypewriter";
-import { useChatStore, type ChatMessage } from "../../stores/chatStore";
+import { canReplyToQuestion, useChatStore, type ChatMessage } from "../../stores/chatStore";
 
 type MessageBubbleProps = {
   onOpenBook?: (id: string) => void;
@@ -53,7 +53,6 @@ export default function MessageBubble({ message, ready, onTyped, onOpenBook, rea
   const isQuestion = isWaitingInteraction &&
     (kind === "ask" || kind === "reading_question");
   const isTimedInteraction = isWaitingInteraction && message.expires_at !== undefined;
-  const canSelectInteraction = isTimedInteraction;
 
   useEffect(() => {
     if (!isTimedInteraction || message.paused_at !== null && message.paused_at !== undefined) return;
@@ -86,7 +85,6 @@ export default function MessageBubble({ message, ready, onTyped, onOpenBook, rea
   return (
     <div
       className={`message-bubble message-bubble--${role} message-bubble--${kind}`}
-      onClick={canSelectInteraction ? () => selectQuestion(message.attempt_id ?? null) : undefined}
     >
       {kind === "initiate_chat" && <span className="message-bubble__badge">{
         message.planNudge ? frontendPolicy.copy.PersonalPlans.nudge_badge
@@ -131,6 +129,15 @@ export default function MessageBubble({ message, ready, onTyped, onOpenBook, rea
           {message.paused_at !== null && message.paused_at !== undefined && frontendPolicy.copy.MessageBubble.text_5}
         </span>
       )}
+      {!readOnly && !branch && ready && (!typewrite || done)
+        && canReplyToQuestion(message, now + serverTimeOffset) && (
+          <button type="button" className="message-bubble__question-action" onClick={(event) => {
+            event.stopPropagation();
+            selectQuestion(message.attempt_id ?? null);
+          }}>
+            {frontendPolicy.copy.MessageBubble.reply_to_question}
+          </button>
+        )}
       {isQuestion && message.attempt_id !== undefined && (
         <button
           type="button"

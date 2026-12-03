@@ -136,8 +136,15 @@ class DesireFacade:
     async def get_desire(self, desire_id: str) -> ShortTermDesire | None:
         return await self._store.get_desire(desire_id)
 
-    async def satisfy_in_transaction(self, desire_id: str) -> Event | None:
-        return await self._lifecycle.satisfy_in_transaction(desire_id, True)
+    async def satisfy_in_transaction(
+        self, desire_id: str, *, late_reply: bool = False
+    ) -> Event | None:
+        return await self._lifecycle.satisfy_in_transaction(
+            desire_id, True, late_reply=late_reply
+        )
+
+    async def await_late_reply_in_transaction(self, desire_id: str) -> None:
+        await self._lifecycle.await_late_reply_in_transaction(desire_id)
 
     async def expire_in_transaction(self, desire_id: str) -> Event | None:
         return await self._lifecycle.expire_in_transaction(desire_id)

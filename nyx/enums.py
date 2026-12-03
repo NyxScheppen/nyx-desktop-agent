@@ -66,6 +66,7 @@ class InteractionKind(StrEnum):
 class InteractionStatus(StrEnum):
     WAITING = "waiting"
     CLAIMED = "claimed"
+    LATE_CLAIMED = "late_claimed"
     ANSWERED = "answered"
     EXPIRED = "expired"
     FAILED = "failed"
@@ -163,6 +164,7 @@ class ReadingBehavior(StrEnum):         # 阅读冲动 5 复合行为
 class DesireStatus(StrEnum):
     PENDING = "pending"
     ACTIVE = "active"
+    AWAITING_REPLY = "awaiting_reply"
     SATISFIED = "satisfied"
     EXPIRED = "expired"
     SUPPRESSED = "suppressed"

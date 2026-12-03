@@ -23,16 +23,24 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
 from nyx.activity.store import ActivityStore  # noqa: E402
-from nyx.enums import ActivityStatus, ActivityType, EventType, TickType  # noqa: E402
+from nyx.enums import (  # noqa: E402
+    ActivityStatus,
+    ActivityType,
+    EventType,
+    InteractionKind,
+    InteractionStatus,
+    TickType,
+)
 from nyx.eval.acceptance import (  # noqa: E402
     REPORT_PATH,
     AcceptanceDriver,
     AcceptanceReport,
     write_report,
 )
+from nyx.events.event import internal_text_event  # noqa: E402
 from nyx.policy import policy  # noqa: E402
 from nyx.timezone import USER_TIMEZONE  # noqa: E402
-from nyx.types import Activity, EvalRecord, LlmMessage  # noqa: E402
+from nyx.types import Activity, EvalRecord, InteractionAttempt, LlmMessage  # noqa: E402
 
 CONTINUITY = runpy.run_path(
     str(Path(__file__).with_name("nyx-p5-companion-continuity-e2e.py"))
@@ -481,6 +489,65 @@ async def reply_disposition(desktop: Page, mobile: Page, app, model) -> None:
         assert await page.get_by_text(question, exact=True).count() == 1
 
 
+async def late_question_reply(desktop: Page, mobile: Page, app) -> None:
+    question = "你小时候最喜欢哪本绘本？"
+    statement = "我想起了几本童年绘本。"
+    now = time.time()
+    store = app.expression._interaction_store
+    for identity, text, status in (
+        ("old-question", question, InteractionStatus.EXPIRED),
+        ("old-statement", statement, InteractionStatus.WAITING),
+    ):
+        event = internal_text_event(EventType.INITIATE_CHAT, text, identity)
+        event.timestamp = now - 86400
+        deadline = now - 84600 if status is InteractionStatus.EXPIRED else now + 1800
+        await store.create(InteractionAttempt(
+            id=identity, kind=InteractionKind.INITIATE_CHAT, source_id=identity,
+            correlation_id=identity, text=text, created_at=now - 86400,
+            expires_at=deadline, status=status,
+        ))
+        event.content.update(attempt_id=identity, expires_at=deadline)
+        await app.bus.publish(event)
+    await desktop.reload(wait_until="commit")
+    await desktop.get_by_role("button", name="聊天", exact=True).click()
+    await mobile.reload(wait_until="commit")
+    await open_mobile_view(mobile, policy("frontend", "copy.Mobile.chat", str))
+    copy = policy("frontend", "copy.MessageBubble.reply_to_question", str)
+    cancel = policy("frontend", "copy.ChatInput.cancel_reply_target", str)
+    for page in (desktop, mobile):
+        bubble = page.locator(".message-bubble").filter(has_text=question)
+        action = bubble.get_by_role("button", name=copy)
+        await action.click()
+        field = page.locator(".chat-input__field")
+        assert await field.evaluate("(field) => field === document.activeElement")
+        cancel_action = page.get_by_role("button", name=cancel)
+        await cancel_action.wait_for()
+        await cancel_action.click()
+        await cancel_action.wait_for(state="hidden")
+        plain = page.locator(".message-bubble").filter(has_text=statement)
+        await plain.get_by_text(statement, exact=True).wait_for()
+        assert await plain.get_by_role("button", name=copy).count() == 0
+        await plain.get_by_text(statement, exact=True).click()
+        assert await cancel_action.count() == 0
+    await mobile.locator(".message-bubble").filter(has_text=question).get_by_role(
+        "button", name=copy
+    ).click()
+    answer = "我最喜欢的是《好饿的毛毛虫》。"
+    field = mobile.locator(".chat-input__field")
+    await field.fill(answer)
+    await field.press("Enter")
+
+    async def attached():
+        attempt = await store.get("old-question")
+        return attempt.status is InteractionStatus.ANSWERED and attempt.answer_event_id
+
+    identity = await SUPPORT["until"](attached)
+    event = await app.bus.get_event(identity)
+    assert event.content["reply_to"] == "old-question"
+    await desktop.get_by_text(answer, exact=True).wait_for()
+    print("PASS: only questions show the reply action, including expired questions")
+
+
 async def personal_plans(desktop: Page, mobile: Page, app, model) -> None:
     mobile_chat = policy("frontend", "copy.Mobile.chat", str)
     async def mobile_view(name: str) -> None:
@@ -778,6 +845,7 @@ async def main() -> None:
                         await singleton_settings(desktop, mobile)
                         await creative_works(desktop, app, client, model)
                         await chat_photos(desktop, mobile, desktop_branch)
+                        await late_question_reply(desktop, mobile, app)
                     finally:
                         await browser.close()
             finally:

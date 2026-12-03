@@ -88,87 +88,113 @@ class ExpressionInteractionStore:
             row = await cursor.fetchone()
         return _row_to_attempt(row) if row is not None else None
 
+    async def owned_reply(self, reply_event_id: str) -> InteractionAttempt | None:
+        async with self._operation():
+            return await self._owned_reply(reply_event_id)
+
+    async def _owned_reply(self, reply_event_id: str) -> InteractionAttempt | None:
+        cursor = await self._db.conn.execute(
+            "SELECT * FROM expression_interaction_attempt "
+            "WHERE answer_event_id=? AND status IN (?, ?, ?) "
+            "ORDER BY created_at DESC, id DESC LIMIT 1",
+            (reply_event_id, InteractionStatus.CLAIMED.value,
+             InteractionStatus.LATE_CLAIMED.value, InteractionStatus.ANSWERED.value),
+        )
+        row = await cursor.fetchone()
+        return _row_to_attempt(row) if row is not None else None
+
     async def claim_reply(
-        self, reply_event_id: str, reply_to: str | None = None
+        self, reply_event_id: str, reply_to: str | None = None,
+        *, reply_at: float | None = None,
     ) -> InteractionAttempt | None:
         async with self._operation() as should_commit:
+            owned = await self._owned_reply(reply_event_id)
+            if owned is not None:
+                return owned
             if reply_to is None:
                 cursor = await self._db.conn.execute(
-                    "SELECT * FROM expression_interaction_attempt "
-                    "WHERE answer_event_id = ? AND status IN (?, ?) "
-                    "ORDER BY created_at DESC, id DESC LIMIT 1",
-                    (
-                        reply_event_id,
-                        InteractionStatus.CLAIMED.value,
-                        InteractionStatus.ANSWERED.value,
-                    ),
+                    "SELECT * FROM expression_interaction_attempt WHERE status=? "
+                    "AND (kind<>? OR paused_at IS NOT NULL OR expires_at>?) "
+                    "ORDER BY created_at DESC, id DESC LIMIT 2",
+                    (InteractionStatus.WAITING.value,
+                     InteractionKind.INITIATE_CHAT.value,
+                     reply_at if reply_at is not None else time.time()),
                 )
-                owned = await cursor.fetchone()
-                if owned is not None:
-                    return _row_to_attempt(owned)
-            if reply_to is not None:
-                target = reply_to
+                rows = list(await cursor.fetchall())
+                selected = rows[0] if len(rows) == 1 else None
+            else:
                 cursor = await self._db.conn.execute(
-                    "SELECT * FROM expression_interaction_attempt WHERE id = ?",
-                    (target,),
+                    "SELECT * FROM expression_interaction_attempt WHERE id=?",
+                    (reply_to,),
                 )
                 selected = await cursor.fetchone()
-                if selected is None:
-                    return None
                 if (
-                    selected["answer_event_id"] == reply_event_id
-                    and selected["status"]
-                    in (
-                        InteractionStatus.CLAIMED.value,
-                        InteractionStatus.ANSWERED.value,
-                    )
-                ):
-                    return _row_to_attempt(selected)
-                if (
-                    selected["kind"] == InteractionKind.INITIATE_CHAT.value
+                    selected is not None
+                    and selected["kind"] == InteractionKind.INITIATE_CHAT.value
                     and selected["status"] == InteractionStatus.ANSWERED.value
                 ):
                     cursor = await self._db.conn.execute(
-                        "SELECT id FROM expression_interaction_attempt "
-                        "WHERE kind=? AND source_id=? AND status=? "
+                        "SELECT * FROM expression_interaction_attempt "
+                        "WHERE kind=? AND source_id=? AND status IN (?, ?) "
                         "ORDER BY created_at DESC, id DESC LIMIT 1",
                         (selected["kind"], selected["source_id"],
-                         InteractionStatus.WAITING.value),
+                         InteractionStatus.WAITING.value,
+                         InteractionStatus.EXPIRED.value),
                     )
-                    continuation = await cursor.fetchone()
-                    if continuation is not None:
-                        target = continuation["id"]
-            else:
-                cursor = await self._db.conn.execute(
-                    "SELECT id FROM expression_interaction_attempt "
-                    "WHERE status = ? ORDER BY created_at DESC, id DESC LIMIT 2",
-                    (InteractionStatus.WAITING.value,),
-                )
-                rows = list(await cursor.fetchall())
-                target = rows[0]["id"] if len(rows) == 1 else None
-            if target is None:
+                    selected = await cursor.fetchone()
+            if selected is None:
                 return None
+            status = InteractionStatus(selected["status"])
+            late = (
+                reply_to is not None and reply_at is not None
+                and selected["kind"] == InteractionKind.INITIATE_CHAT.value
+                and (
+                    status is InteractionStatus.EXPIRED
+                    or (
+                        selected["paused_at"] is None
+                        and selected["expires_at"] <= reply_at
+                    )
+                )
+            )
+            if status is not InteractionStatus.WAITING and not (
+                late and status is InteractionStatus.EXPIRED
+            ):
+                return None
+            claimed = (
+                InteractionStatus.LATE_CLAIMED if late else InteractionStatus.CLAIMED
+            )
             cursor = await self._db.conn.execute(
-                "UPDATE expression_interaction_attempt "
-                "SET status = ?, answer_event_id = ? "
-                "WHERE id = ? AND status = ?",
-                (
-                    InteractionStatus.CLAIMED.value,
-                    reply_event_id,
-                    target,
-                    InteractionStatus.WAITING.value,
-                ),
+                "UPDATE expression_interaction_attempt SET status=?, answer_event_id=? "
+                "WHERE id=? AND status=?",
+                (claimed.value, reply_event_id, selected["id"], status.value),
             )
             if cursor.rowcount != 1:
                 return None
             if should_commit:
                 await self._db.conn.commit()
             cursor = await self._db.conn.execute(
-                "SELECT * FROM expression_interaction_attempt WHERE id = ?",
-                (target,),
+                "SELECT * FROM expression_interaction_attempt WHERE id=?",
+                (selected["id"],),
             )
             row = await cursor.fetchone()
         return _row_to_attempt(row) if row is not None else None
+
+    async def initiative_reply_candidates(
+        self, reply_at: float
+    ) -> list[InteractionAttempt]:
+        async with self._operation():
+            cursor = await self._db.conn.execute(
+                "SELECT * FROM expression_interaction_attempt WHERE created_at<=? AND ("
+                "(kind=? AND status IN (?, ?)) OR "
+                "(kind<>? AND status=? AND (expires_at>? OR paused_at IS NOT NULL))) "
+                "ORDER BY created_at DESC, id DESC",
+                (reply_at, InteractionKind.INITIATE_CHAT.value,
+                 InteractionStatus.WAITING.value, InteractionStatus.EXPIRED.value,
+                 InteractionKind.INITIATE_CHAT.value, InteractionStatus.WAITING.value,
+                 reply_at),
+            )
+            rows = await cursor.fetchall()
+        return [_row_to_attempt(row) for row in rows]
 
     async def claim_expired(self, now: float) -> InteractionAttempt | None:
         async with self._operation() as should_commit:
@@ -211,13 +237,14 @@ class ExpressionInteractionStore:
             cursor = await self._db.conn.execute(
                 "UPDATE expression_interaction_attempt SET status = ?, "
                 "answered_at = ?, answer_event_id = ? "
-                "WHERE id = ? AND status = ? AND answer_event_id = ?",
+                "WHERE id = ? AND status IN (?, ?) AND answer_event_id = ?",
                 (
                     InteractionStatus.ANSWERED.value,
                     time.time(),
                     reply_event_id,
                     attempt_id,
                     InteractionStatus.CLAIMED.value,
+                    InteractionStatus.LATE_CLAIMED.value,
                     reply_event_id,
                 ),
             )
@@ -266,14 +293,13 @@ class ExpressionInteractionStore:
         async with self._operation() as should_commit:
             cursor = await self._db.conn.execute(
                 "UPDATE expression_interaction_attempt SET status=?, "
-                "answered_at=?, answer_event_id=? WHERE id=? AND kind IN (?, ?) "
+                "answered_at=?, answer_event_id=? WHERE id=? AND kind=? "
                 "AND (status=? OR (status=? AND answer_event_id IS NULL))",
                 (
                     InteractionStatus.ANSWERED.value,
                     reply_at,
                     reply_event_id,
                     attempt_id,
-                    InteractionKind.INITIATE_CHAT.value,
                     InteractionKind.SCHEDULED.value,
                     InteractionStatus.EXPIRED.value,
                     InteractionStatus.CLAIMED.value,
@@ -398,16 +424,20 @@ class ExpressionInteractionStore:
                 else "answer_event_id = ?"
             )
             params: tuple[object, ...] = (
+                InteractionStatus.LATE_CLAIMED.value,
+                InteractionStatus.EXPIRED.value,
                 InteractionStatus.WAITING.value,
                 attempt_id,
                 InteractionStatus.CLAIMED.value,
+                InteractionStatus.LATE_CLAIMED.value,
             )
             if reply_event_id is not None:
                 params += (reply_event_id,)
             cursor = await self._db.conn.execute(
                 "UPDATE expression_interaction_attempt "
-                "SET status = ?, answer_event_id = NULL "
-                f"WHERE id = ? AND status = ? AND {owner_clause}",
+                "SET status = CASE WHEN status=? THEN ? ELSE ? END, "
+                "answer_event_id = NULL "
+                f"WHERE id = ? AND status IN (?, ?) AND {owner_clause}",
                 params,
             )
             if should_commit:

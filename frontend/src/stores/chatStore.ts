@@ -1,5 +1,6 @@
 import { formatPolicyText } from "../lib/policy";
 import frontendPolicy from "../../../nyx/settings/frontend.json";
+import expressionPolicy from "../../../nyx/settings/expression.json";
 import { captureScope, isScopeCurrent, scopedSetter } from "../api/characterScope";
 import { create } from "zustand";
 import {
@@ -51,7 +52,24 @@ export type ChatMessage = {
   expires_at?: number;
   paused_at?: number | null;
   question_status?: QuestionStatus;
+  isQuestion?: boolean;
 };
+
+export function canReplyToQuestion(message: ChatMessage, now: number): boolean {
+  if (message.role !== "nyx" || message.attempt_id === undefined) return false;
+  if (message.kind === "ask" || message.kind === "reading_question") {
+    return isWaitingQuestion(message, now);
+  }
+  const canQuoteInitiative = message.kind === "speak" ||
+    (message.kind === "initiate_chat" && !message.scheduled && !message.planNudge);
+  return canQuoteInitiative && (message.isQuestion ?? expressionPolicy.classifier.QUESTION_MARKS
+    .some((mark) => message.content.includes(mark)));
+}
+
+function isWaitingQuestion(message: ChatMessage, now: number): boolean {
+  return message.attempt_id !== undefined && message.question_status === "waiting"
+    && (message.paused_at != null || message.expires_at === undefined || message.expires_at > now);
+}
 
 type ChatState = {
   messages: ChatMessage[];
@@ -207,6 +225,7 @@ function toChatMessage(e: BackendEvent): ChatMessage | null {
     msg.question_status = "waiting";
   }
   if (typeof e.content.expires_at === "number") msg.expires_at = e.content.expires_at;
+  if (typeof e.content.is_question === "boolean") msg.isQuestion = e.content.is_question;
   return msg;
 }
 
@@ -274,6 +293,12 @@ export const useChatStore = create<ChatState>((set, get) => {
     const ids = e.reply_to_event_ids ?? (knownInputs.has(e.correlation_id) ? [e.correlation_id] : []);
     if (!e.reply_to_event_ids && ids.length === 0 && get().isSending) earlyLegacy.add(e.correlation_id);
     for (const id of ids) { completed.add(id); removePending(id); }
+    if (e.answered_attempt_id !== undefined) {
+      set((s) => ({
+        messages: s.messages.map((message) => message.attempt_id === e.answered_attempt_id
+          ? { ...message, question_status: "answered" } : message),
+      }));
+    }
     refreshWaiting();
     return true;
   };
@@ -318,6 +343,9 @@ export const useChatStore = create<ChatState>((set, get) => {
     if ("expires_at" in e && typeof e.expires_at === "number") {
       msg.expires_at = e.expires_at;
     }
+    if ("is_question" in e && typeof e.is_question === "boolean") {
+      msg.isQuestion = e.is_question;
+    }
     if (get().messages.some((message) => message.id === msg.id)) return false;
     set((s) => ({
       messages: mergeMessages([...s.messages, msg]),
@@ -338,23 +366,26 @@ export const useChatStore = create<ChatState>((set, get) => {
     const current = () => isScopeCurrent(scope) && version === generation;
     const commit = scopedSetter(set);
     if (get().isSending) return false;
-    const candidates = get().messages.filter(
-      (message) => message.attempt_id !== undefined && message.question_status === "waiting",
+    const now = Date.now() / 1000 + get().serverTimeOffset;
+    const messages = get().messages;
+    const currentQuestions = messages.filter((message) =>
+      isWaitingQuestion(message, now) && canReplyToQuestion(message, now),
     );
     const hasPending = Object.values(get().pendingReplies).some((item) => item.status !== "dead_letter");
     const selected = get().replyTargetId;
     const discussion = get().discussionMode;
-    if (typeof explicitReplyTo === "string" && !candidates.some((message) => message.attempt_id === explicitReplyTo)) {
+    const replyTo = annotation || explicitReplyTo === null
+      ? undefined : explicitReplyTo ?? selected ?? undefined;
+    if (replyTo !== undefined && !messages.some((message) => message.attempt_id === replyTo
+        && (isWaitingQuestion(message, now) || canReplyToQuestion(message, now)))) {
       commit({ sendError: frontendPolicy.copy.Mobile.question_changed });
       return false;
     }
-    if (explicitReplyTo === undefined && !annotation && !hasPending && candidates.length > 1 && selected === null) {
+    if (explicitReplyTo === undefined && !annotation && !hasPending
+        && currentQuestions.length > 1 && selected === null) {
       commit({ sendError: frontendPolicy.copy.chatStore.sendError });
       return false;
     }
-    const replyTo = annotation || explicitReplyTo === null ? undefined : explicitReplyTo ?? selected ?? (
-      !hasPending && candidates.length === 1 ? candidates[0].attempt_id : undefined
-    );
     if (annotation) {
       const key = JSON.stringify([annotation.reply_event_id, annotation.comment]);
       set((s) => ({ annotationPersistence: { ...s.annotationPersistence,
@@ -379,7 +410,7 @@ export const useChatStore = create<ChatState>((set, get) => {
       if (replyTo !== undefined) {
         commit((s) => ({
           messages: s.messages.map((message) =>
-            message.attempt_id === replyTo
+            message.attempt_id === replyTo && message.question_status === "waiting"
               ? { ...message, question_status: "claimed" }
               : message,
           ),

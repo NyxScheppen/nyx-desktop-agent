@@ -106,6 +106,8 @@ export type TextEvent<T extends TextEventType> = SseBase & {
   expires_at?: number;
   reply_complete?: true;
   reply_to_event_ids?: string[];
+  answered_attempt_id?: string;
+  is_question?: boolean;
 };
 
 type ReplyDispositionEvent = SseBase & {
@@ -346,8 +348,11 @@ export function parseSseEvent(type: string, data: unknown): SseEvent | null {
           ...(typeof data.plan_id === "string" ? { plan_id: data.plan_id } : {}),
           ...(typeof data.attempt_id === "string" ? { attempt_id: data.attempt_id } : {}),
           ...(isFiniteNumber(data.expires_at) ? { expires_at: data.expires_at } : {}),
+          ...(typeof data.is_question === "boolean" ? { is_question: data.is_question } : {}),
           ...(data.reply_complete === true ? {
             reply_complete: true, reply_to_event_ids: data.reply_to_event_ids,
+            ...(typeof data.answered_attempt_id === "string"
+              ? { answered_attempt_id: data.answered_attempt_id } : {}),
           } : {}),
         } as SseEvent)
       : null;
@@ -425,6 +430,7 @@ export type DesireType = "interaction" | "exploration" | "creation" | "rest";
 export type DesireStatus =
   | "pending"
   | "active"
+  | "awaiting_reply"
   | "satisfied"
   | "expired"
   | "suppressed";

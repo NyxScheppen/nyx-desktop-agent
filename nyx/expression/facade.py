@@ -49,6 +49,7 @@ from nyx.expression.classifier import (
     derive_request_text,
     has_calendar_intent,
     has_explicit_tool_intent,
+    is_question,
     should_load_discussion,
 )
 from nyx.expression.mutter import (
@@ -431,6 +432,94 @@ class ExpressionFacade:
             correlation_id=event.id,
         ))
 
+    async def _match_late_reply(self, event: Event) -> bool:
+        store = self._interaction_store
+        if store is None:
+            return False
+        if await store.owned_reply(event.id) is not None:
+            return True
+        candidates = await store.initiative_reply_candidates(event.timestamp)
+        if not any(_wait_ended(attempt, event.timestamp) for attempt in candidates):
+            return False
+
+        recent_count = policy("expression", "initiative_history.recent_priority", int)
+        limit = policy("expression", "initiative_history.related_candidates", int)
+        message = event.content["message"]
+        if len(candidates) > limit:
+            related = await self._initiative_candidates(message, [
+                InitiativeRecord(item.id, item.text, item.created_at, item.status, None)
+                for item in candidates
+            ])
+            by_id = {item.id: item for item in candidates}
+            ordered = dict.fromkeys([
+                *(item.id for item in candidates[:recent_count]),
+                *(record.id for record in related),
+                *(item.id for item in candidates),
+            ])
+            candidates = [by_id[identity] for identity in list(ordered)[:limit]]
+        evidence = []
+        late_targets: set[str] = set()
+        for attempt in candidates:
+            if attempt.kind is InteractionKind.INITIATE_CHAT:
+                opening, _ = await self._initiative_history(attempt)
+            else:
+                opening = attempt
+            waiting = not _wait_ended(attempt, event.timestamp)
+            if not waiting:
+                late_targets.add(attempt.id)
+            evidence.append({
+                "id": attempt.id, "opening": opening.text,
+                "opened_at": format_prompt_time(opening.created_at),
+                "followup": attempt.text if opening.id != attempt.id else None,
+                "waiting": waiting,
+            })
+        if not late_targets:
+            return False
+
+        async def produce(retry: str | None) -> str | None:
+            messages = [
+                LlmMessage(role="system", content=policy(
+                    "expression", "initiative_history.late_reply_match", str
+                )),
+                LlmMessage(role="user", content=json.dumps(
+                    {
+                        "message": message,
+                        "message_at": format_prompt_time(event.timestamp),
+                        "candidates": evidence,
+                    }, ensure_ascii=False
+                )),
+            ]
+            if retry is not None:
+                messages.append(LlmMessage(role="user", content=retry))
+            output = await self._llm.complete(
+                messages, module="expression", output_type="late_initiative_reply",
+                correlation_id=event.id, json_mode=True,
+            )
+            await self._evaluator.evaluate(output)
+            data: Any = json.loads(output.content)
+            if isinstance(data, dict) and "attempt_id" in data:
+                match = cast(dict[str, object], data)["attempt_id"]
+                if match is None or isinstance(match, str) and any(
+                    attempt.id == match for attempt in candidates
+                ):
+                    return match
+            raise ValueError(policy(
+                "expression", "initiative_history.late_reply_invalid_match", str
+            ))
+
+        try:
+            match = await validated(produce)
+        except PolicyError:
+            raise
+        except Exception:
+            _LOGGER.warning(policy(
+                "expression", "initiative_history.late_reply_match_error", str
+            ), event.id, exc_info=True)
+            return False
+        return match in late_targets and (
+            await self.answer_waiting(event.id, match) is not None
+        )
+
     async def record_without_reply(self, event: Event) -> bool:
         """Recover or create a decision that ends the current reply wait."""
         for decision in ("recorded", "deferred"):
@@ -439,6 +528,13 @@ class ExpressionFacade:
                 return True
         text = event.content["message"]
         discussion = event.content.get("discussion")
+        if (
+            event.content.get("reply_to") is None
+            and "quote_message_id" not in event.content
+            and event.content.get("annotation") is None
+            and await self._match_late_reply(event)
+        ):
+            return False
         if (
             event.content.get("reply_to") is not None
             or event.content.get("photo_id") is not None
@@ -695,7 +791,13 @@ class ExpressionFacade:
         self, state: ReplyState, attempt: InteractionAttempt
     ) -> Literal["satisfied", "in_progress", "unmet"] | None:
         desire = await self._desire.get_desire(attempt.source_id)
-        if desire is None or desire.status is not DesireStatus.ACTIVE:
+        if desire is None or (
+            desire.status is not DesireStatus.ACTIVE
+            and not (
+                attempt.status is InteractionStatus.LATE_CLAIMED
+                and desire.status in (DesireStatus.AWAITING_REPLY, DesireStatus.EXPIRED)
+            )
+        ):
             return None
         opening, previous = await self._initiative_history(attempt)
         current = [
@@ -762,7 +864,13 @@ class ExpressionFacade:
         initiative = (
             answered if answered is not None
             and answered.kind is InteractionKind.INITIATE_CHAT
-            and answered.status is InteractionStatus.CLAIMED else None
+            and answered.status in (
+                InteractionStatus.CLAIMED, InteractionStatus.LATE_CLAIMED
+            ) else None
+        )
+        late = (
+            initiative is not None
+            and initiative.status is InteractionStatus.LATE_CLAIMED
         )
         verdict = (
             await self._judge_initiative(state, initiative)
@@ -797,12 +905,16 @@ class ExpressionFacade:
             attempt = InteractionAttempt(
                 id=str(uuid4()), kind=initiative.kind, source_id=initiative.source_id,
                 correlation_id=correlation, text=body, created_at=now,
-                expires_at=now + self._config.chat_ignore_timeout,
+                expires_at=now if late else now + self._config.chat_ignore_timeout,
+                status=InteractionStatus.EXPIRED if late else InteractionStatus.WAITING,
             )
             terminal.content.update(
                 attempt_id=attempt.id, expires_at=attempt.expires_at,
                 kind=attempt.kind.value, answered_initiative_id=initiative.id,
+                is_question=is_question(body),
             )
+        if answered is not None:
+            terminal.content["answered_attempt_id"] = answered.id
         if durable:
             terminal.content.update(
                 reply_complete=True,
@@ -889,7 +1001,7 @@ class ExpressionFacade:
                         try:
                             if verdict == "satisfied":
                                 settlement = await self._desire.satisfy_in_transaction(
-                                    initiative.source_id
+                                    initiative.source_id, late_reply=late
                                 )
                             else:
                                 settlement = await self._desire.expire_in_transaction(
@@ -1370,57 +1482,27 @@ class ExpressionFacade:
         store = self._interaction_store
         if store is None:
             return None
-        settlement: Event | None = None
-        try:
-            async with store.db.transaction():
-                event = await self._bus.get_event(reply_event_id)
-                attempt = await store.claim_reply(reply_event_id, reply_to)
-                if (
-                    event is None and attempt is not None
-                    and attempt.kind is InteractionKind.INITIATE_CHAT
-                    and attempt.status is InteractionStatus.CLAIMED
-                ):
+        async with store.db.transaction():
+            event = await self._bus.get_event(reply_event_id)
+            attempt = await store.claim_reply(
+                reply_event_id, reply_to, reply_at=event.timestamp if event else None
+            )
+            if attempt is not None and attempt.kind is InteractionKind.INITIATE_CHAT:
+                if event is None and attempt.status is InteractionStatus.CLAIMED:
                     # Initiative evidence must be recoverable from committed inputs.
                     await store.release_claim(attempt.id, reply_event_id)
                     return None
-                if (
-                    event is not None and attempt is not None
-                    and attempt.kind is InteractionKind.INITIATE_CHAT
-                    and attempt.status is InteractionStatus.CLAIMED
-                    and attempt.paused_at is None
-                    and event.timestamp >= attempt.expires_at
-                    and await store.finish_expired(attempt.id, reply_event_id)
-                ):
-                    settlement = await self._desire.expire_in_transaction(
+                if attempt.status is InteractionStatus.LATE_CLAIMED:
+                    await self._desire.await_late_reply_in_transaction(
                         attempt.source_id
                     )
-                    if reply_to is not None:
-                        reply_to = attempt.id
-                    attempt = None
-                if (
-                    attempt is None and reply_to is not None
-                    and event is not None and event.type is EventType.USER_MESSAGE
-                ):
-                    closing = await store.get(reply_to)
-                    if (
-                        settlement is None and closing is not None
-                        and closing.kind is InteractionKind.INITIATE_CHAT
-                        and closing.status is InteractionStatus.CLAIMED
-                        and closing.answer_event_id is None
-                        and await store.finish_expired(closing.id)
-                    ):
-                        settlement = await self._desire.expire_in_transaction(
-                            closing.source_id
-                        )
-                    attempt = await store.record_late_answer(
-                        reply_to, reply_event_id, event.timestamp
-                    )
-        except BaseException:
-            if settlement is not None and not await self._bus.is_durable(settlement.id):
-                self._bus.persisted_count -= 1
-            raise
-        if settlement is not None:
-            await self._bus.announce_committed(settlement)
+            if (
+                attempt is None and reply_to is not None
+                and event is not None and event.type is EventType.USER_MESSAGE
+            ):
+                attempt = await store.record_late_answer(
+                    reply_to, reply_event_id, event.timestamp
+                )
         return attempt
 
     async def pending_questions(self) -> list[InteractionAttempt]:
@@ -1742,7 +1824,9 @@ class ExpressionFacade:
                 self._ask_cid = None
             if (
                 answered is not None and answered.kind is InteractionKind.INITIATE_CHAT
-                and answered.status is InteractionStatus.CLAIMED
+                and answered.status in (
+                    InteractionStatus.CLAIMED, InteractionStatus.LATE_CLAIMED
+                )
             ):
                 quoted_initiative, _ = await self._initiative_history(answered)
             if (
@@ -1794,7 +1878,11 @@ class ExpressionFacade:
                 )
                 if quoted_initiative.kind is InteractionKind.INITIATE_CHAT:
                     desire = await self._desire.get_desire(quoted_initiative.source_id)
-                    if desire is not None and desire.status is DesireStatus.ACTIVE:
+                    if desire is not None and (
+                        desire.status is DesireStatus.ACTIVE
+                        or answered is not None
+                        and answered.status is InteractionStatus.LATE_CLAIMED
+                    ):
                         temporal_context += "\n\n" + policy(
                             "desire", "interaction.reply", str
                         ).format(p0=_interaction_condition(desire))
@@ -2223,7 +2311,7 @@ class ExpressionFacade:
                     attempt_id=attempt.id, expires_at=attempt.expires_at
                 )
             if desire is not None:
-                event.content["desire_id"] = desire.id
+                event.content.update(desire_id=desire.id, is_question=is_question(body))
             if scheduled is not None:
                 event.content.update(
                     schedule_id=scheduled.id, scheduled_due_at=scheduled.due_at
@@ -2416,33 +2504,27 @@ class ExpressionFacade:
         return template.format(subject=subject)
 
     async def check_timeouts(self, now: float) -> None:
-        """Close the wait and its linked desire together when the deadline passes."""
+        """Release deadlines without settling an unanswered proactive goal."""
         store = self._interaction_store
         if store is not None:
             while True:
-                settlement: Event | None = None
-                try:
-                    async with store.db.transaction():
-                        attempt = await store.claim_expired(now)
-                        if attempt is None or not await store.finish_expired(
-                            attempt.id
-                        ):
-                            return
-                        if attempt.kind is InteractionKind.INITIATE_CHAT:
-                            settlement = await self._desire.expire_in_transaction(
-                                attempt.source_id
-                            )
-                except BaseException:
-                    if settlement is not None and not await self._bus.is_durable(
-                        settlement.id
-                    ):
-                        self._bus.persisted_count -= 1
-                    raise
-                if settlement is not None:
-                    await self._bus.announce_committed(settlement)
+                async with store.db.transaction():
+                    attempt = await store.claim_expired(now)
+                    if attempt is None or not await store.finish_expired(attempt.id):
+                        return
+                    if attempt.kind is InteractionKind.INITIATE_CHAT:
+                        await self._desire.await_late_reply_in_transaction(
+                            attempt.source_id
+                        )
         if self._waiting_user and now - self._ask_at >= self._config.ask_timeout:
             self._waiting_user = False
             self._ask_cid = None
+
+
+def _wait_ended(attempt: InteractionAttempt, reply_at: float) -> bool:
+    return attempt.status is InteractionStatus.EXPIRED or (
+        attempt.paused_at is None and attempt.expires_at <= reply_at
+    )
 
 
 def _interaction_condition(desire: ShortTermDesire) -> str:

@@ -612,19 +612,34 @@ class DesireLifecycle:
         if event is not None:
             await self._bus.announce_committed(event)
 
+    async def await_late_reply_in_transaction(self, desire_id: str) -> None:
+        """End active waiting without applying failure feedback."""
+        desire = await self._store.get_desire(desire_id)
+        if (
+            desire is not None
+            and desire.type is DesireType.INTERACTION
+            and desire.status is DesireStatus.ACTIVE
+        ):
+            desire.status = DesireStatus.AWAITING_REPLY
+            await self._store.update_desire(desire)
+
     async def satisfy_in_transaction(
-        self, desire_id: str, goal_met: bool
+        self, desire_id: str, goal_met: bool, *, late_reply: bool = False
     ) -> Event | None:
         """Settle inside the caller's transaction and return the stored event."""
-        return await self._satisfy_request(desire_id, goal_met, in_transaction=True)
+        return await self._satisfy_request(
+            desire_id, goal_met, in_transaction=True, late_reply=late_reply
+        )
 
     async def _satisfy_request(
-        self, desire_id: str, goal_met: bool, *, in_transaction: bool
+        self, desire_id: str, goal_met: bool, *, in_transaction: bool,
+        late_reply: bool = False,
     ) -> "Event | None":
         desire = await self._store.get_desire(desire_id)
-        if desire is None or desire.status in (
-            DesireStatus.SATISFIED,
-            DesireStatus.EXPIRED,
+        if desire is None or desire.status is DesireStatus.SATISFIED:
+            return None
+        if desire.status in (DesireStatus.EXPIRED, DesireStatus.AWAITING_REPLY) and (
+            not late_reply or not goal_met or desire.type is not DesireType.INTERACTION
         ):
             return None
         if desire.status is DesireStatus.ACTIVE:

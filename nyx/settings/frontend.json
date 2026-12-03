@@ -317,12 +317,15 @@
       "button": "取消批注",
       "button_2": "发送批注",
       "text": "发送",
-      "small": "她正在想，你可以继续说"
+      "small": "她正在想，你可以继续说",
+      "reply_target": "正在回复",
+      "cancel_reply_target": "取消引用"
     },
     "MessageBubble": {
       "span": "欲望搭话",
       "span_2": "提问",
       "selection_actions": "选中文字的操作",
+      "reply_to_question": "回复这条",
       "annotate": "批注",
       "copy": "复制",
       "copy_error": "复制失败，可使用系统的复制操作。",

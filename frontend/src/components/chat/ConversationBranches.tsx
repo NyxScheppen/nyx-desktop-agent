@@ -1,3 +1,4 @@
+import { postBranchPhoto, type PhotoDraft } from "../../api/client";
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import expressionPolicy from "../../../../nyx/settings/expression.json";
 import { captureScope, isScopeCurrent } from "../../api/characterScope";
@@ -17,18 +18,19 @@ const messageLimit = expressionPolicy.limits.ChatPayload_message_max_length;
 
 type BranchAction = { turn: string; edit: boolean };
 
-function branchLabel(branch: ConversationBranch): string {
+export function branchLabel(branch: ConversationBranch): string {
   const id = branch.id.slice(0, 8);
   if (!branch.name) return [copy.label, new Date(branch.created_at * 1000).toLocaleString(), id].join(" · ");
   return branch.before_turn ? [branch.name, id].join(" · ") : branch.name;
 }
 
-function branchMessages(turns: ConversationTurn[]): ChatMessage[] {
+function branchMessages(turns: ConversationTurn[], branch: string): ChatMessage[] {
   return turns.flatMap((turn) => {
     const common = { correlation_id: turn.id, timestamp: turn.timestamp, preloaded: true };
     const inputs: ChatMessage[] = turn.inputs.map((input) => ({
       ...common, id: turn.id + "/" + input.id, role: "user", kind: "message", content: input.text,
       annotation: turn.annotation ?? undefined,
+      photoId: input.photo_id ?? undefined, photoBranch: branch,
     }));
     return [...inputs, {
       ...common, id: turn.id, role: "nyx", kind: turn.reply_kind === "speak" ? "speak" : "ask",
@@ -61,7 +63,7 @@ export default function ConversationBranches({ messages, now, onOpenBook, mobile
   const editField = useRef<HTMLTextAreaElement>(null);
   const nameField = useRef<HTMLInputElement>(null);
   const sendingMain = useChatStore((store) => store.isSending);
-  const visible = useMemo(() => selected === null ? messages : branchMessages(turns), [selected, messages, turns]);
+  const visible = useMemo(() => selected === null ? messages : branchMessages(turns, selected), [selected, messages, turns]);
   const replyTargets = useMemo(() => {
     const users = new Set(visible.filter((item) => item.role === "user").map((item) => item.id));
     const terminals = new Map<string, { id: string; inputs: string[] }>();
@@ -84,8 +86,8 @@ export default function ConversationBranches({ messages, now, onOpenBook, mobile
     setHasMore(result.has_more);
   }
 
-  async function run(operation: (current: () => boolean) => Promise<void>) {
-    if (running.current) return;
+  async function run(operation: (current: () => boolean) => Promise<void>): Promise<boolean> {
+    if (running.current) return false;
     running.current = true;
     const scope = captureScope();
     const current = () => mounted.current && isScopeCurrent(scope);
@@ -93,8 +95,10 @@ export default function ConversationBranches({ messages, now, onOpenBook, mobile
     setError("");
     try {
       await operation(current);
+      return current();
     } catch (problem) {
       if (current()) setError(problem instanceof Error ? problem.message : String(problem));
+      return false;
     } finally {
       running.current = false;
       if (current()) setBusy(false);
@@ -139,9 +143,11 @@ export default function ConversationBranches({ messages, now, onOpenBook, mobile
   }
 
   async function addReply(branch: string, expectedHead: string, text: string,
-    current: () => boolean, note?: ReplyAnnotation) {
-    const identity = requestId(JSON.stringify([branch, expectedHead, text, note]));
-    const turn = await sendConversationBranch(branch, identity, expectedHead, text, note);
+    current: () => boolean, note?: ReplyAnnotation, photo?: PhotoDraft) {
+    const identity = requestId(JSON.stringify([branch, expectedHead, text, note, photo?.requestId]));
+    const turn = photo
+      ? await postBranchPhoto(branch, identity, expectedHead, text, photo)
+      : await sendConversationBranch(branch, identity, expectedHead, text, note);
     if (!current()) return;
     setTurns((old) => [...old.filter((item) => item.id !== turn.id), turn]);
     setHead(turn.id);
@@ -172,10 +178,12 @@ export default function ConversationBranches({ messages, now, onOpenBook, mobile
     });
   }
 
-  function send(note?: ReplyAnnotation) {
+  function send(photo?: PhotoDraft, note?: ReplyAnnotation): Promise<boolean> {
     const text = (note?.comment ?? draft).trim();
-    if (!selected || !head || !text) return;
-    void run((current) => addReply(selected, head, text, current, note && { ...note, comment: text }));
+    if (!selected || !head || (!text && !photo)) return Promise.resolve(false);
+    return run((current) => addReply(
+      selected, head, text, current, note && { ...note, comment: text }, photo,
+    ));
   }
 
   const timeline = <label className="chat-input__mode chat-input__branch">
@@ -227,12 +235,12 @@ export default function ConversationBranches({ messages, now, onOpenBook, mobile
     />
     {error && !action && <p className="conversation-error" role="alert">{error}{" "}
       <button type="button" disabled={busy} onClick={refresh}>{copy.refresh}</button></p>}
-    <ChatInput showReplyHint={!mobile} timeline={timeline} branch={selected === null ? undefined : {
+    <ChatInput key={`composer:${selected ?? "main"}`} showReplyHint={!mobile} timeline={timeline} branch={selected === null ? undefined : {
       draft, update: setDraft, send, busy,
       annotation,
       updateAnnotation: (comment) => setAnnotation((value) => value && { ...value, comment }),
       cancelAnnotation: () => setAnnotation(null),
-      sendAnnotation: () => { if (annotation) send(annotation); },
+      sendAnnotation: () => { if (annotation) void send(undefined, annotation); },
     }} />
     <dialog className="conversation-branch-dialog" ref={dialog} aria-labelledby="conversation-branch-title"
       onCancel={(event) => {

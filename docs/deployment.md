@@ -122,6 +122,8 @@ railway deployment list --service nyx-frontend --environment production --limit 
 - 后端 `NYX_DATABASE_URL` 引用托管 PostgreSQL 的连接变量；应用卷继续挂载 `/app/data`。
 - 云端 QQ 已启用时，后端使用 `NYX_CONFIG=/app/nyx.config.yaml`、
   `NYX_ONEBOT_WS_URL=ws://napcat.railway.internal:3001` 及既有角色绑定。
+- 聊天照片通过现有中转站调用 `deepseek-v4.1-flash`，复用后端的 `ANZHIYU_API_KEY`。
+  用样图验证识图，再核对主线和分支照片库。
 
 不要用后端公网 URL 代替私网上游：公网路由依赖 Host，改成前端 Host 可能绕回前端；
 改成后端 Host 又会被 Nyx 的 `NYX_PUBLIC_ORIGIN` 校验以 `invalid_host` 拒绝。

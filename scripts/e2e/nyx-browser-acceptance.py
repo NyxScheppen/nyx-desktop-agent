@@ -11,10 +11,12 @@ import time
 from contextlib import ExitStack
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from io import BytesIO
 from pathlib import Path
 from unittest.mock import patch
 
 import httpx
+from PIL import Image
 from playwright.async_api import Locator, Page, async_playwright
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -644,6 +646,47 @@ async def personal_plans(desktop: Page, mobile: Page, app, model) -> None:
     assert await mobile.get_by_text(f"你安排的「{title}」", exact=False).count() == 1
 
 
+async def chat_photos(desktop: Page, mobile: Page, branch: str) -> None:
+    output = BytesIO()
+    Image.new("RGB", (640, 512), "green").save(output, format="PNG")
+    image = {"name": "fixture.png", "mimeType": "image/png", "buffer": output.getvalue()}
+    await open_mobile_view(mobile, policy("frontend", "copy.Mobile.chat", str))
+    chat = mobile.locator(".nyx-mobile__chat")
+    timeline = chat.get_by_role("combobox", name="对话分支")
+    await timeline.select_option(branch)
+    await chat.get_by_role("textbox", name="在这条分支继续聊").wait_for()
+    await chat.locator('input[type="file"]').set_input_files(image)
+    await chat.get_by_role("img", name="照片预览").wait_for()
+    await chat.get_by_role("button", name="发送", exact=True).click()
+    await chat.get_by_role("img", name="聊天照片").wait_for()
+    assert await chat.get_by_role("img", name="照片预览").count() == 0
+
+    await desktop.get_by_role("button", name="照片库", exact=True).click()
+    gallery = desktop.get_by_role("region", name="照片库")
+    await gallery.get_by_text("这条时间线还没有照片。").wait_for()
+    await gallery.get_by_role("combobox", name="时间线").select_option(branch)
+    await gallery.get_by_role("button", name="照片模型观察到绿色方块。").click()
+    dialog = desktop.get_by_role("dialog", name="照片预览")
+    await dialog.get_by_text("尼克斯看到的内容").wait_for()
+    await dialog.get_by_role("img").wait_for()
+    await dialog.get_by_role("button", name="关闭照片预览").click()
+
+    await open_mobile_view(mobile, "照片库")
+    mobile_gallery = mobile.get_by_role("region", name="照片库")
+    await mobile_gallery.get_by_role("combobox", name="时间线").select_option(branch)
+    await mobile_gallery.get_by_role("button", name="照片模型观察到绿色方块。").wait_for()
+
+    await open_mobile_view(mobile, policy("frontend", "copy.Mobile.chat", str))
+    await chat.locator(".chat-input__field").fill("主线照片附言")
+    await chat.locator('input[type="file"]').set_input_files(image)
+    await chat.get_by_role("button", name="发送", exact=True).click()
+    await chat.get_by_role("img", name="聊天照片").wait_for()
+    await chat.get_by_text("主线照片附言", exact=True).wait_for()
+    await mobile.reload()
+    await chat.get_by_role("img", name="聊天照片").wait_for()
+    print("PASS: mobile photo upload, main history replay and desktop/mobile galleries")
+
+
 async def main() -> None:
     frontend = ROOT / "frontend"
     vite = frontend / "node_modules" / "vite" / "bin" / "vite.js"
@@ -664,6 +707,10 @@ async def main() -> None:
         patch("nyx.api.routes.policy", local_ports),
         ExitStack() as stack,
     ):
+        stack.enter_context(patch("nyx.api.routes.VisionClient.from_config", return_value=object()))
+        stack.enter_context(patch(
+            "nyx.api.routes.describe_photo", return_value="照片模型观察到绿色方块。",
+        ))
         model = BrowserModel(None)
         async with SUPPORT["fixture"](
             Path(directory), model, fast=True, port=backend_port,
@@ -730,6 +777,7 @@ async def main() -> None:
                         await personal_plans(desktop, mobile, app, model)
                         await singleton_settings(desktop, mobile)
                         await creative_works(desktop, app, client, model)
+                        await chat_photos(desktop, mobile, desktop_branch)
                     finally:
                         await browser.close()
             finally:

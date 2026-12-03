@@ -8,6 +8,7 @@ export type View =
   | "tasks"
   | "plans"
   | "creation"
+  | "photos"
   | "memory"
   | "behavior"
   | "eval"

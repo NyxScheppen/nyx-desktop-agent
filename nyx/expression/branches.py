@@ -8,6 +8,7 @@ from dataclasses import dataclass, replace
 from typing import Any, cast
 
 from nyx.db import Database
+from nyx.expression.photos import ChatPhoto, ChatPhotos, PhotoUpload
 from nyx.llm.client import LlmClient
 from nyx.memory.conversation_chunks import text_tokens
 from nyx.memory.facts import format_source_time, is_fact_query, parse_fact_extraction
@@ -33,6 +34,7 @@ class InvalidBranchAnnotation(ValueError):
 class BranchInput:
     id: str
     text: str
+    photo_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -75,6 +77,7 @@ class Branches:
         ],
     ) -> None:
         self.db = db
+        self.photos = ChatPhotos(db)
         self.read_terminal = read_terminal
         self.generate = generate
 
@@ -177,10 +180,15 @@ class Branches:
         expected_head: str,
         message: str,
         annotation: ReplyAnnotation | None = None,
+        *,
+        photo: PhotoUpload | None = None,
+        recognize: Callable[[PhotoUpload, str], Awaitable[str]] | None = None,
     ) -> BranchTurn:
+        item = BranchInput(identity, message, identity if photo is not None else None)
+        digest = photo.digest if photo is not None else None
         async with self.db.transaction():
             existing = await self._retry(
-                branch_id, identity, expected_head, message, annotation,
+                branch_id, expected_head, item, annotation, digest,
             )
             if existing is not None:
                 return existing
@@ -202,6 +210,21 @@ class Branches:
         messages, evidence = self._context(
             history, self._annotation_context(message, annotation)
         )
+        visual: ChatPhoto | None = None
+        if photo is not None:
+            assert recognize is not None
+            visual = ChatPhoto(
+                identity, time.time(), message, await recognize(photo, message),
+            )
+            if not message:
+                messages[-1] = LlmMessage(
+                    role="user", content=policy("vision", "chat.photo_only", str),
+                )
+        photo_context = await self.photos.context(
+            message, branch_id=branch_id, current_photo=visual,
+        )
+        if photo_context:
+            messages.insert(-1, LlmMessage(role="system", content=photo_context))
         answer = await self.generate(messages, evidence, identity)
         if not answer.strip():
             raise RuntimeError(
@@ -210,8 +233,8 @@ class Branches:
         turn = BranchTurn(
             identity,
             history[0].position + 1 if history else 1,
-            time.time(),
-            [BranchInput(identity, message)],
+            visual.timestamp if visual is not None else time.time(),
+            [item],
             answer,
             expected_head,
             "speak",
@@ -225,15 +248,15 @@ class Branches:
             )
             if cursor.rowcount == 0:
                 existing = await self._retry(
-                    branch_id,
-                    identity,
-                    expected_head,
-                    message,
-                    annotation,
+                    branch_id, expected_head, item, annotation, digest,
                 )
                 if existing is None:
                     raise BranchConflict(branch_id)
                 return existing
+            if photo is not None and visual is not None:
+                if await self.photos.digest(identity) is not None:
+                    raise BranchConflict(identity)
+                await self.photos.insert(visual, photo, main=False)
             await self._insert(branch_id, turn)
         return turn
 
@@ -345,18 +368,19 @@ class Branches:
     async def _retry(
         self,
         branch_id: str,
-        identity: str,
         expected_head: str,
-        message: str,
+        item: BranchInput,
         annotation: ReplyAnnotation | None,
+        digest: str | None,
     ) -> BranchTurn | None:
-        turn = await self._find_turn(branch_id, identity)
+        turn = await self._find_turn(branch_id, item.id)
         if turn is not None and (
             turn.previous_turn_id != expected_head
-            or turn.inputs != [BranchInput(identity, message)]
+            or turn.inputs != [item]
             or turn.annotation != annotation
+            or (digest is not None and await self.photos.digest(item.id) != digest)
         ):
-            raise BranchConflict(identity)
+            raise BranchConflict(item.id)
         return turn
 
     async def _insert(self, branch_id: str, turn: BranchTurn) -> None:
@@ -371,7 +395,11 @@ class Branches:
                 turn.id,
                 turn.timestamp,
                 json.dumps(
-                    [(item.id, item.text) for item in turn.inputs],
+                    [
+                        (item.id, item.text, item.photo_id)
+                        if item.photo_id is not None else (item.id, item.text)
+                        for item in turn.inputs
+                    ],
                     ensure_ascii=False,
                 ),
                 turn.reply,
@@ -381,6 +409,13 @@ class Branches:
                 if turn.annotation else None,
             ),
         )
+        for item in turn.inputs:
+            if item.photo_id is not None:
+                await self.db.conn.execute(
+                    "INSERT INTO chat_photo_branch (branch_id, photo_id) VALUES (?, ?) "
+                    "ON CONFLICT (branch_id, photo_id) DO NOTHING",
+                    (branch_id, item.photo_id),
+                )
 
     @staticmethod
     def _annotation_context(message: str, annotation: ReplyAnnotation | None) -> str:

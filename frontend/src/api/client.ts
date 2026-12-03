@@ -212,6 +212,68 @@ export async function postChat(
   });
 }
 
+export type PhotoDraft = { file: File; requestId: string };
+
+export type ChatPhoto = {
+  id: string;
+  timestamp: number;
+  caption: string;
+  description: string;
+};
+
+function photoForm(photo: PhotoDraft, message: string, requestId = photo.requestId): FormData {
+  const form = new FormData();
+  form.set("image", photo.file);
+  form.set("request_id", requestId);
+  form.set("message", message);
+  return form;
+}
+
+export function postChatPhoto(
+  photo: PhotoDraft, message: string, replyTo?: string, discussion?: boolean | null,
+): Promise<{ event_id: string; annotation_persistence?: "recorded" | "pending" }> {
+  const body = photoForm(photo, message);
+  if (replyTo !== undefined) body.set("reply_to", replyTo);
+  if (discussion !== undefined && discussion !== null) body.set("discussion", String(discussion));
+  return request(BASE_URL + "/api/chat/photos", { method: "POST", body });
+}
+
+export function postBranchPhoto(
+  branch: string, requestId: string, head: string, message: string, photo: PhotoDraft,
+): Promise<ConversationTurn> {
+  const body = photoForm(photo, message, requestId);
+  body.set("expected_head", head);
+  return request(BASE_URL + "/api/chat/branches/" + encodeURIComponent(branch) + "/photos", {
+    method: "POST", body,
+  });
+}
+
+function photoQuery(branch: string | null): URLSearchParams {
+  const parameters = new URLSearchParams();
+  if (branch !== null) parameters.set("branch_id", branch);
+  return parameters;
+}
+
+export function getChatPhotos(
+  branch: string | null, before?: string, signal?: AbortSignal,
+): Promise<{ photos: ChatPhoto[]; has_more: boolean }> {
+  const parameters = photoQuery(branch);
+  if (before !== undefined) parameters.set("before", before);
+  return request(BASE_URL + "/api/chat/photos?" + parameters, { signal });
+}
+
+export async function getChatPhotoImage(
+  id: string, branch: string | null, signal: AbortSignal, thumbnail = false,
+): Promise<Blob> {
+  const parameters = photoQuery(branch);
+  if (thumbnail) parameters.set("thumbnail", "true");
+  const res = await checkedFetch(
+    BASE_URL + "/api/chat/photos/" + encodeURIComponent(id) + "?" + parameters,
+    { signal },
+  );
+  return res.blob();
+}
+
 export type ConversationBranch = {
   id: string;
   parent_id: string | null;
@@ -226,14 +288,14 @@ export type ConversationTurn = {
   id: string;
   position: number;
   timestamp: number;
-  inputs: { id: string; text: string }[];
+  inputs: { id: string; text: string; photo_id?: string | null }[];
   reply: string;
   reply_kind: "speak" | "ask" | null;
   annotation: ReplyAnnotation | null;
 };
 
-export function getConversationBranches(): Promise<ConversationBranch[]> {
-  return request(BASE_URL + "/api/chat/branches");
+export function getConversationBranches(signal?: AbortSignal): Promise<ConversationBranch[]> {
+  return request(BASE_URL + "/api/chat/branches", { signal });
 }
 
 export function getConversationTurns(branch: string | null, before?: number): Promise<{

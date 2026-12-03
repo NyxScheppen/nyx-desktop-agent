@@ -28,6 +28,7 @@ from nyx.expression.classifier import (
     has_calendar_intent,
     is_question,
 )
+from nyx.expression.photos import ChatPhotos
 from nyx.expression.prompt import (
     _READING_BLOCK_MAX_CHARS,
     DISCUSSION_USE_TOOLS_TASK,
@@ -100,6 +101,7 @@ def _discussion(state: "ReplyState") -> bool:
 
 
 class ReplyState(TypedDict):
+    photo_context: NotRequired[str]
     input_mode: Literal["durable", "direct"]
     deferred_reply: NotRequired[bool]
     input_events: list[Event]
@@ -173,6 +175,7 @@ class ReplyDeps:
     previous_calendar_page: (
         Callable[[], Awaitable[dict[str, object] | None]] | None
     ) = None
+    photos: ChatPhotos | None = None
 
 
 _LOGGER = logging.getLogger(__name__)
@@ -295,6 +298,8 @@ def build_reply_graph(deps: ReplyDeps) -> CompiledStateGraph[ReplyState]:
             )
         else:
             current = state["message"]
+        if not current.strip() and state.get("photo_context"):
+            current = policy("vision", "chat.photo_only", str)
         summaries = "\n".join(
             policy("expression", "pipeline.templates.user_prompt_text_3", str).format(
                 p0=policy("expression", "pipeline.copy.user_prompt_text_2", str)
@@ -322,6 +327,7 @@ def build_reply_graph(deps: ReplyDeps) -> CompiledStateGraph[ReplyState]:
                 if summaries
                 else "",
                 build_conversation_segments_prompt(state["conversation_segments"]),
+                state.get("photo_context", ""),
                 build_user_prompt(
                     current,
                     state["context"],
@@ -482,7 +488,22 @@ def build_reply_graph(deps: ReplyDeps) -> CompiledStateGraph[ReplyState]:
             if recall_conversation and is_fact_query(state["message"])
             else []
         )
+        photo_context = ""
+        if deps.photos is not None:
+            photo_context = await deps.photos.context(
+                state["message"],
+                current_ids=[
+                    photo_id
+                    for event in state["input_events"]
+                    if isinstance(photo_id := event.content.get("photo_id"), str)
+                ],
+                received_at=max(
+                    (event.timestamp for event in state["input_events"]),
+                    default=state["sampled_at"],
+                ),
+            )
         return {
+            "photo_context": photo_context,
             "conversation_segments": recalled_segments,
             "memories": memories,
             "facts": facts,

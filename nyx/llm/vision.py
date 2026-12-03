@@ -56,12 +56,18 @@ class VisionClient:
 
     async def describe(self, image_bytes: bytes) -> str:
         """截图 → 一句话中文描述。非文本响应 raise（对齐 LlmClient.complete）。"""
+        return await self.describe_image(image_bytes, "image/png", _DESCRIBE_PROMPT)
+
+    async def describe_image(
+        self, image_bytes: bytes, media_type: str, prompt: str,
+    ) -> str:
+        """Describe an explicitly supplied image using the configured provider."""
         b64 = base64.b64encode(image_bytes).decode("ascii")
         content: list[str | dict[Any, Any]] = [
-            {"type": "text", "text": _DESCRIBE_PROMPT},
+            {"type": "text", "text": prompt},
             {
                 "type": "image_url",
-                "image_url": {"url": f"data:image/png;base64,{b64}"},
+                "image_url": {"url": f"data:{media_type};base64,{b64}"},
             },
         ]
         response = await self._model.ainvoke([HumanMessage(content=content)])

@@ -13,3 +13,9 @@ llm:
   base_url: https://sub.anzhiyu.com/v1
   model: deepseek-v4-pro
   api_key_env: ANZHIYU_API_KEY
+
+vision:
+  provider: deepseek
+  base_url: https://sub.anzhiyu.com/v1
+  model: deepseek-v4.1-flash
+  api_key_env: ANZHIYU_API_KEY

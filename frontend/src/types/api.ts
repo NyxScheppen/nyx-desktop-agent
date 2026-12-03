@@ -161,6 +161,7 @@ export type PendingQuestion = {
 export type UserMessageEvent = SseBase & {
   event: "user_message";
   message: string;
+  photo_id?: string;
   annotation?: ReplyAnnotation;
 };
 
@@ -353,9 +354,11 @@ export function parseSseEvent(type: string, data: unknown): SseEvent | null {
   }
   if (type === "user_message") {
     if (data.annotation != null && !isReplyAnnotation(data.annotation)) return null;
+    if (data.photo_id != null && typeof data.photo_id !== "string") return null;
     return typeof data.message === "string"
       ? ({ ...base, event: type, message: data.message,
           ...(isReplyAnnotation(data.annotation) ? { annotation: data.annotation } : {}),
+          ...(typeof data.photo_id === "string" ? { photo_id: data.photo_id } : {}),
         } as UserMessageEvent)
       : null;
   }

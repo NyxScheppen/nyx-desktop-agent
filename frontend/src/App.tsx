@@ -15,6 +15,7 @@ import InnerStatePanel from "./components/inner/InnerStatePanel";
 import SettingsView from "./components/layout/SettingsView";
 import ActivityPanel from "./components/panels/ActivityPanel";
 import CreationPanel from "./components/panels/CreationPanel";
+import PhotoLibraryPanel from "./components/panels/PhotoLibraryPanel";
 import DesiresPanel from "./components/panels/DesiresPanel";
 import CompanionSimulation, { type ReviewTab } from "./components/panels/CompanionSimulation";
 import ExpressionHistoryPanel from "./components/panels/ExpressionHistoryPanel";
@@ -186,6 +187,7 @@ function ConnectedApp({ mobile }: { mobile: boolean }) {
     if (panel === "task-compose" || panel === "tasks") return <ActivityPanel view="tasks" />;
     if (panel === "plans") return <PersonalPlansPanel key={generation} />;
     if (panel === "creation") return <CreationPanel />;
+    if (panel === "photos") return <PhotoLibraryPanel key={generation} />;
     if (panel === "memory") return <MemoryPanel />;
     if (panel === "eval") {
       if (desktopSandbox && !sandboxVisible) {

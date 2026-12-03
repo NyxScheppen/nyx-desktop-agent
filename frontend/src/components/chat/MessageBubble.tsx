@@ -1,6 +1,7 @@
 import { formatPolicyText } from "../../lib/policy";
 import frontendPolicy from "../../../../nyx/settings/frontend.json";
 import { useEffect, useRef, useState } from "react";
+import ChatPhotoImage, { PhotoDialog } from "./ChatPhotoImage";
 import { useTypewriter } from "../../hooks/useTypewriter";
 import { useChatStore, type ChatMessage } from "../../stores/chatStore";
 
@@ -20,6 +21,7 @@ type MessageBubbleProps = {
 // 不再挂情绪 sprite（视觉改造：尼克斯消息旁只显示信息）。
 export default function MessageBubble({ message, ready, onTyped, onOpenBook, readOnly, branch }: MessageBubbleProps) {
   const { role, kind, content } = message;
+  const [largePhoto, setLargePhoto] = useState(false);
   const isNyxText =
     kind === "speak" ||
     kind === "ask" ||
@@ -92,6 +94,12 @@ export default function MessageBubble({ message, ready, onTyped, onOpenBook, rea
           : frontendPolicy.copy.MessageBubble.span
       }</span>}
       {kind === "reading_question" && <span className="message-bubble__badge">{frontendPolicy.copy.MessageBubble.span_2}</span>}
+      {message.photoId && <ChatPhotoImage id={message.photoId} branch={message.photoBranch ?? null}
+        alt={frontendPolicy.copy.ChatPhotos.message} onOpen={() => setLargePhoto(true)} />}
+      {largePhoto && message.photoId && <PhotoDialog onClose={() => setLargePhoto(false)}>
+        <ChatPhotoImage id={message.photoId} branch={message.photoBranch ?? null}
+          alt={frontendPolicy.copy.ChatPhotos.message} />
+      </PhotoDialog>}
       <span
         className="message-bubble__content"
         data-speak-id={!readOnly && kind === "speak" && !isWaitingInteraction && ready &&

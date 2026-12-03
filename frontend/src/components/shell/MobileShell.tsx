@@ -60,7 +60,9 @@ export default function MobileShell({ style, messages, now, renderPanel }: {
     window.addEventListener("hashchange", changed);
     function back(event: Event) {
       const branchDialog = document.querySelector(".conversation-branch-dialog[open]");
-      if (drawer.current?.open) drawer.current.close();
+      const photoDialog = document.querySelector<HTMLDialogElement>(".chat-photo__dialog[open]");
+      if (photoDialog) photoDialog.close();
+      else if (drawer.current?.open) drawer.current.close();
       else if (branchDialog) branchDialog.dispatchEvent(new Event("cancel", { cancelable: true }));
       else if ((event as CustomEvent<boolean>).detail) window.history.back();
       else if (window.location.hash) window.location.hash = "chat";
@@ -116,7 +118,7 @@ export default function MobileShell({ style, messages, now, renderPanel }: {
     : route.view === "settings" ? settings
     : entries.find((entry) => entry.view === route.view)?.label;
   const sections = [
-    { name: copy.daily, views: ["chat", "library", "plans", "activity", "memory"] },
+    { name: copy.daily, views: ["chat", "library", "photos", "plans", "activity", "memory"] },
     { name: role?.name ?? copy.character, views: ["inner", "desire", "creation"] },
     { name: copy.management, views: ["behavior", "eval", "settings"] },
   ];

@@ -10,14 +10,14 @@ import secrets
 import time
 import uuid
 from collections.abc import AsyncGenerator, Callable
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import date
 from pathlib import Path
 from typing import Annotated, Any, Literal, cast
 from urllib.parse import urlsplit
 from uuid import UUID
 
-from fastapi import FastAPI, File, HTTPException, Query, Request, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
@@ -41,7 +41,16 @@ from nyx.expression.branches import (
     ConversationBranch,
     InvalidBranchAnnotation,
 )
+from nyx.expression.photos import (
+    ChatPhoto,
+    ChatPhotos,
+    InvalidPhoto,
+    PhotoUpload,
+    decode_photo,
+    describe_photo,
+)
 from nyx.initiative import MAX_COOLDOWN, MIN_COOLDOWN
+from nyx.llm.vision import VisionClient
 from nyx.memory.facade import build_source_topic
 from nyx.planning import PlanConflict, PlanInput, calendar_day_bounds
 from nyx.policy import policy
@@ -474,6 +483,163 @@ def build_app(
             app.expression.read_branch_terminal,
             app.expression.generate_branch_reply,
         )
+
+    def chat_photos() -> ChatPhotos:
+        if app.database is None:
+            raise HTTPException(503, policy("vision", "chat.errors.unavailable", str))
+        return ChatPhotos(app.database)
+
+    async def read_photo(image: UploadFile) -> PhotoUpload:
+        try:
+            size = policy("vision", "chat.max_bytes", int)
+            return await asyncio.to_thread(decode_photo, await image.read(size + 1))
+        except InvalidPhoto as error:
+            if error.too_large:
+                raise HTTPException(
+                    413, policy("vision", "chat.errors.too_large", str),
+                ) from error
+            raise HTTPException(
+                422, policy("vision", "chat.errors.invalid", str),
+            ) from error
+
+    async def recognize(upload: PhotoUpload, message: str) -> str:
+        try:
+            return await describe_photo(
+                VisionClient.from_config(app.config.vision), upload, message,
+            )
+        except Exception as error:
+            logging.getLogger(__name__).warning(
+                "Chat photo recognition failed (%s)", type(error).__name__,
+            )
+            raise HTTPException(
+                503, policy("vision", "chat.errors.unavailable", str),
+            ) from error
+
+    @fast.get("/api/chat/photos")
+    async def api_chat_photos(
+        branch_id: UUID | None = None, before: UUID | None = None,
+    ) -> dict[str, Any]:
+        try:
+            photos, has_more = await chat_photos().page(
+                str(branch_id) if branch_id else None,
+                str(before) if before else None,
+            )
+        except KeyError as error:
+            raise HTTPException(
+                404, policy("vision", "chat.errors.missing", str),
+            ) from error
+        return {"photos": photos, "has_more": has_more}
+
+    @fast.get("/api/chat/photos/{photo_id}")
+    async def api_chat_photo_image(
+        photo_id: UUID, branch_id: UUID | None = None, thumbnail: bool = False,
+    ) -> Response:
+        try:
+            media_type, image = await chat_photos().image(
+                str(branch_id) if branch_id else None, str(photo_id),
+                thumbnail=thumbnail,
+            )
+        except KeyError as error:
+            raise HTTPException(
+                404, policy("vision", "chat.errors.missing", str),
+            ) from error
+        return Response(
+            image, media_type=media_type, headers={"Cache-Control": "no-store"},
+        )
+
+    @fast.post("/api/chat/branches/{branch_id}/photos", response_model=None)
+    async def api_chat_branch_photo(
+        branch_id: UUID,
+        request_id: Annotated[UUID, Form()],
+        expected_head: Annotated[str, Form(min_length=1)],
+        image: Annotated[UploadFile, File()],
+        message: Annotated[str, Form(max_length=policy(
+            "expression", "limits.ChatPayload_message_max_length", int,
+        ))] = "",
+    ) -> BranchTurn:
+        upload = await read_photo(image)
+        try:
+            return await conversation_branches().reply(
+                str(branch_id), str(request_id), expected_head, message.strip(),
+                photo=upload, recognize=recognize,
+            )
+        except KeyError as error:
+            raise HTTPException(
+                404, policy("expression", "conversation_branches.copy.missing", str),
+            ) from error
+        except BranchConflict as error:
+            raise HTTPException(
+                409, policy("expression", "conversation_branches.copy.conflict", str),
+            ) from error
+
+    @fast.post("/api/chat/photos")
+    async def api_chat_send_photo(
+        request: Request,
+        request_id: Annotated[UUID, Form()],
+        image: Annotated[UploadFile, File()],
+        message: Annotated[str, Form(max_length=policy(
+            "expression", "limits.ChatPayload_message_max_length", int,
+        ))] = "",
+        reply_to: Annotated[str | None, Form()] = None,
+        discussion: Annotated[bool | None, Form()] = None,
+    ) -> dict[str, str]:
+        photos = chat_photos()
+        upload = await read_photo(image)
+        identity = str(request_id)
+        caption = message.strip()
+        content: dict[str, Any] = {
+            "message": caption,
+            "discussion": discussion,
+            "photo_id": identity,
+        }
+        if reply_to is not None:
+            content["reply_to"] = reply_to
+        if request.state.nyx_auth == "device":
+            content["transport"] = "paired_device"
+        event = replace(
+            root_event(EventType.USER_MESSAGE, content),
+            id=identity, correlation_id=identity,
+        )
+
+        async def already_committed() -> bool:
+            previous = await app.bus.get_event(identity)
+            digest = await photos.digest(identity)
+            if previous is None and digest is None:
+                return False
+            if (
+                previous is not None
+                and previous.type is EventType.USER_MESSAGE
+                and previous.content.get("photo_id") == identity
+                and previous.content.get("message") == caption
+                and digest == upload.digest
+            ):
+                return True
+            raise HTTPException(409, policy("vision", "chat.errors.conflict", str))
+
+        try:
+            async with photos.db.transaction():
+                if await already_committed():
+                    return {"event_id": identity}
+            description = await recognize(upload, caption)
+            if app.host is not None:
+                await app.host.online_before_chat(f"chat:{identity}")
+            async with photos.db.transaction(write=True):
+                if await already_committed():
+                    return {"event_id": identity}
+                if not app.bus.accepting:
+                    raise RuntimeError(policy("vision", "chat.errors.unavailable", str))
+                event = replace(event, timestamp=time.time())
+                await app.bus.append_in_transaction(event)
+                await photos.insert(
+                    ChatPhoto(identity, event.timestamp, caption, description), upload,
+                    main=True,
+                )
+        except (RuntimeError, TimeoutError) as error:
+            raise HTTPException(
+                503, policy("vision", "chat.errors.unavailable", str),
+            ) from error
+        await app.bus.announce_committed(event)
+        return {"event_id": identity}
 
     @fast.get("/api/chat/branches")
     async def api_chat_branches() -> list[ConversationBranch]:

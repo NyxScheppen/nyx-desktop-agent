@@ -55,6 +55,11 @@ def _qmark_to_pyformat(sql: str) -> str:
     return "".join(output)
 
 
+def _postgres_column_types(statement: str) -> str:
+    statement = re.sub(r"\bREAL\b", "DOUBLE PRECISION", statement, flags=re.IGNORECASE)
+    return re.sub(r"\bBLOB\b", "BYTEA", statement, flags=re.IGNORECASE)
+
+
 def _sqlite_sql_to_postgres(sql: str) -> str:
     statement = _qmark_to_pyformat(sql)
     statement = statement.replace(
@@ -220,10 +225,7 @@ def postgres_migrations(
         ):
             continue
         assert statement is not None
-        statement = re.sub(
-            r"\bREAL\b", "DOUBLE PRECISION", statement, flags=re.IGNORECASE
-        )
-        statement = re.sub(r"\bBLOB\b", "BYTEA", statement, flags=re.IGNORECASE)
+        statement = _postgres_column_types(statement)
         postgres.append(
             statement.replace(
                 "INTEGER PRIMARY KEY AUTOINCREMENT", "BIGSERIAL PRIMARY KEY"
@@ -419,6 +421,8 @@ async def migrate_postgres(
                     continue
                 if version == 55 and statement == "DROP TABLE personality":
                     await _migrate_inner_document(conn)
+                if incremental and statement.startswith("CREATE TABLE"):
+                    statement = _postgres_column_types(statement)
                 await conn.execute(statement)
             if incremental and version == 56:
                 for statement in _conversation_index_triggers():
@@ -1727,6 +1731,30 @@ _MIGRATIONS: list[tuple[int, list[str]]] = [
             "CREATE TABLE personal_plan_completion (plan_id TEXT NOT NULL "
             "REFERENCES personal_plan(id) ON DELETE CASCADE, day TEXT NOT NULL, "
             "PRIMARY KEY (plan_id, day))",
+        ],
+    ),
+    (
+        67,
+        [
+            """CREATE TABLE chat_photo (
+                id TEXT PRIMARY KEY,
+                timestamp DOUBLE PRECISION NOT NULL,
+                caption TEXT NOT NULL,
+                description TEXT NOT NULL,
+                is_main INTEGER NOT NULL CHECK (is_main IN (0, 1)),
+                digest TEXT NOT NULL,
+                media_type TEXT NOT NULL,
+                image BLOB NOT NULL,
+                thumbnail BLOB NOT NULL
+            )""",
+            "CREATE INDEX idx_chat_photo_timeline "
+            "ON chat_photo(is_main, timestamp, id)",
+            """CREATE TABLE chat_photo_branch (
+                branch_id TEXT NOT NULL
+                    REFERENCES conversation_branch(id) ON DELETE CASCADE,
+                photo_id TEXT NOT NULL REFERENCES chat_photo(id) ON DELETE CASCADE,
+                PRIMARY KEY (branch_id, photo_id)
+            )""",
         ],
     ),
 ]

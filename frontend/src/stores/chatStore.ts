@@ -8,6 +8,8 @@ import {
   getPendingQuestions,
   pauseQuestion,
   postChat,
+  postChatPhoto,
+  type PhotoDraft,
   resumeQuestion,
 } from "../api/client";
 import { isValidTimestamp } from "../lib/time";
@@ -32,6 +34,8 @@ export type ChatMessage = {
     | "message" | "speak" | "ask" | "think" | "initiate_chat"
     | "reading_question";
   content: string;
+  photoId?: string;
+  photoBranch?: string;
   annotation?: ReplyAnnotation;
   replyToIds?: string[];
   bookId?: string;
@@ -86,7 +90,7 @@ type ChatState = {
   markTyped: (id: string) => void;
   markSeen: (id: string) => void;
   loadHistory: () => Promise<void>; // 挂载时回填 GET /api/events/log 的历史消息（preloaded，不逐字）
-  sendMessage: (text: string, replyTo?: string | null) => Promise<boolean>; // 成功才清输入框
+  sendMessage: (text: string, replyTo?: string | null, photo?: PhotoDraft) => Promise<boolean>; // 成功才清输入框
   reset: () => void;
 };
 
@@ -182,6 +186,7 @@ function toChatMessage(e: BackendEvent): ChatMessage | null {
     timestamp: e.timestamp,
     preloaded: true,
   };
+  if (isUser && typeof e.content.photo_id === "string") msg.photoId = e.content.photo_id;
   if (isUser && isReplyAnnotation(e.content.annotation)) msg.annotation = e.content.annotation;
   if (e.type === "speak" || e.type === "ask") {
     const inputs = e.content.reply_to_event_ids;
@@ -294,7 +299,10 @@ export const useChatStore = create<ChatState>((set, get) => {
       timestamp: e.timestamp,
       ...(preloaded ? { preloaded: true } : {}),
     };
-    if (e.event === "user_message" && e.annotation) msg.annotation = e.annotation;
+    if (e.event === "user_message") {
+      if (e.annotation) msg.annotation = e.annotation;
+      if (typeof e.photo_id === "string") msg.photoId = e.photo_id;
+    }
     if (e.event === "speak" || e.event === "ask") {
       msg.replyToIds = e.reply_to_event_ids ?? [e.correlation_id];
     }
@@ -323,7 +331,8 @@ export const useChatStore = create<ChatState>((set, get) => {
     append(e, "nyx", e.event, preloaded);
   };
 
-  const send = async (text: string, annotation?: ReplyAnnotation, explicitReplyTo?: string | null): Promise<boolean> => {
+  const send = async (text: string, annotation?: ReplyAnnotation, explicitReplyTo?: string | null,
+    photo?: PhotoDraft): Promise<boolean> => {
     const scope = captureScope();
     const version = generation;
     const current = () => isScopeCurrent(scope) && version === generation;
@@ -353,7 +362,9 @@ export const useChatStore = create<ChatState>((set, get) => {
     }
     commit({ isSending: true, sendError: null, unreadProactive: false });
     try {
-      const { event_id, annotation_persistence } = await postChat(text, replyTo, discussion, annotation);
+      const { event_id, annotation_persistence } = photo
+        ? await postChatPhoto(photo, text, replyTo, discussion)
+        : await postChat(text, replyTo, discussion, annotation);
       if (!current()) return false;
       if (annotation) {
         const key = JSON.stringify([annotation.reply_event_id, annotation.comment]);
@@ -588,7 +599,7 @@ export const useChatStore = create<ChatState>((set, get) => {
         console.error(frontendPolicy.copy.chatStore.text_8, err);
       }
     },
-    sendMessage: (text, replyTo) => send(text, undefined, replyTo),
+    sendMessage: (text, replyTo, photo) => send(text, undefined, replyTo, photo),
     sendAnnotation: async () => {
       const annotation = get().annotationDraft;
       if (!isReplyAnnotation(annotation)) {

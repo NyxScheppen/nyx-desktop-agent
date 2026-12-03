@@ -60,6 +60,7 @@ from nyx.expression.mutter import (
     pick_mutter_category,
     pick_mutter_template,
 )
+from nyx.expression.photos import ChatPhotos
 from nyx.expression.pipeline import ReplyDeps, ReplyState, build_reply_graph
 from nyx.expression.prompt import (
     MUTTER_WANDER_TASK,
@@ -200,6 +201,8 @@ class ExpressionFacade:
                 archive_user_reply=self._archive_user_reply,
                 has_pending_reply_inputs=self._has_pending_reply_inputs,
                 previous_calendar_page=self._previous_calendar_page,
+                photos=ChatPhotos(interaction_store.db)
+                if interaction_store is not None else None,
                 checkpointer=self._checkpointer,
                 book_title=book_title,
             )
@@ -438,6 +441,7 @@ class ExpressionFacade:
         discussion = event.content.get("discussion")
         if (
             event.content.get("reply_to") is not None
+            or event.content.get("photo_id") is not None
             or event.content.get("annotation") is not None
             or (
                 self._interaction_store is not None
@@ -640,7 +644,12 @@ class ExpressionFacade:
         inputs = await self._covered_reply_inputs(event)
         return BranchTurn(
             identity, position, event.timestamp,
-            [BranchInput(item.id, item.content["message"]) for item in inputs],
+            [
+                BranchInput(
+                    item.id, item.content["message"], item.content.get("photo_id"),
+                )
+                for item in inputs
+            ],
             await self._delivered_reply_text(event),
             reply_kind=event.type.value,
         )

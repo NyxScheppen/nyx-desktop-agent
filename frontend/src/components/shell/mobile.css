@@ -42,6 +42,104 @@
 .nyx-mobile .chat-input { flex-shrink: 0; flex-wrap: wrap; padding-bottom: max(.5rem, env(safe-area-inset-bottom)); }
 .nyx-mobile .chat-input__field { min-width: 10rem; }
 .nyx-mobile__chat .chat-input__tools { flex-basis: 100%; }
+.nyx-mobile__chat .chat-input__attach {
+  inline-size: 44px;
+  border-radius: .65rem;
+  background: var(--parchment-deep);
+  color: var(--accent);
+}
+.nyx-mobile__chat .chat-input__photo-preview {
+  align-items: center;
+  justify-content: space-between;
+  min-width: 0;
+  padding: .35rem;
+  border: 1px solid var(--rule);
+  border-radius: .65rem;
+  background: var(--parchment-deep);
+}
+.nyx-mobile__chat .chat-input__photo-preview img {
+  width: 3.5rem;
+  height: 3.5rem;
+}
+.nyx-mobile__chat .chat-input__photo-preview button {
+  flex: none;
+  padding-inline: .75rem;
+}
+.nyx-mobile .photo-library { padding: .25rem; }
+.nyx-mobile .photo-library__header {
+  display: block;
+  margin-bottom: .9rem;
+}
+.nyx-mobile .photo-library__header h2 {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+.nyx-mobile .photo-library__header label {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: center;
+  gap: .65rem;
+  padding: .45rem .65rem;
+  border: 1px solid var(--rule);
+  border-radius: .75rem;
+  background: var(--parchment-deep);
+  font-weight: 600;
+}
+.nyx-mobile .photo-library__header select {
+  width: 100%;
+  min-width: 0;
+  max-width: none;
+  min-height: 44px;
+  border-radius: .45rem;
+  font-weight: normal;
+  text-overflow: ellipsis;
+}
+.nyx-mobile .photo-library__grid {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: .6rem;
+  margin: 0 0 .85rem;
+}
+.nyx-mobile .photo-library__grid li {
+  min-width: 0;
+  overflow: hidden;
+  border: 1px solid var(--rule);
+  border-radius: .65rem;
+  background: var(--parchment-deep);
+}
+.nyx-mobile .photo-library__grid .chat-photo__open { border-radius: 0; }
+.nyx-mobile .photo-library__grid time {
+  margin: 0;
+  padding: .35rem .55rem;
+  overflow-wrap: anywhere;
+}
+.nyx-mobile .chat-photo__dialog {
+  inset: auto 0 0;
+  width: min(100%, 42rem);
+  max-width: 100%;
+  max-height: 92dvh;
+  margin: 0 auto;
+  border-radius: 1rem 1rem 0 0;
+}
+.nyx-mobile .chat-photo__detail {
+  padding: 3.5rem 1rem max(1rem, env(safe-area-inset-bottom));
+}
+.nyx-mobile .chat-photo__detail .chat-photo__image {
+  max-height: 60dvh;
+  border-radius: .6rem;
+}
+.nyx-mobile .chat-photo__close {
+  inset: .45rem .65rem auto auto;
+  width: 44px;
+  height: 44px;
+}
+.nyx-mobile .photo-library__observation {
+  padding: .75rem;
+  border-radius: .6rem;
+  background: var(--parchment-deep);
+}
 .nyx-mobile .settings-layout { display: flex; flex-direction: column; }
 .nyx-mobile .settings-card { min-width: 0; }
 .nyx-mobile__schedule { padding: .65rem 0; border-bottom: 1px solid var(--rule); }

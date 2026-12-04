@@ -209,9 +209,18 @@ async def main() -> None:
     if config.vision.enabled:
         tasks.add(asyncio.create_task(host_vision_loop(host)))
     try:
-        done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        watched = set(tasks)
+        hosted = not frozen and bool(os.environ.get("PORT"))
+        lifecycle = host.lifecycle if hosted else None
+        if hosted and lifecycle is None:
+            raise RuntimeError(policy("runtime", "main.hosted_character_failed", str))
+        if lifecycle is not None:
+            watched.add(lifecycle)
+        done, _ = await asyncio.wait(watched, return_when=asyncio.FIRST_COMPLETED)
         for task in done:
             task.result()
+        if lifecycle is not None and lifecycle in done:
+            raise RuntimeError(policy("runtime", "main.hosted_character_failed", str))
     finally:
         for task in tasks:
             if not task.done():

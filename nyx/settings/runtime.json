@@ -36,7 +36,8 @@
       "ask.md"
     ],
     "_MAX_EPUB_BYTES": 52428800,
-    "_LAUNCH_NONCE_ENV": "NYX_LAUNCH_NONCE"
+    "_LAUNCH_NONCE_ENV": "NYX_LAUNCH_NONCE",
+    "hosted_character_failed": "托管服务的尼克斯运行时已停止"
   },
   "runtime": {
     "DEFAULT_REFLECT_MIN_INTERVAL": {
@@ -89,12 +90,14 @@
       "supervise_bus_text": "总线 run() 异常终止，%.1fs 后重启（第 %d/%d 次）",
       "run_character_text_2": "角色后台循环意外结束",
       "supervise_bus_text_2": "角色总线连续 %d 次异常，停止该运行时",
-      "host_presence_loop_text": "在线补投任务失败 character_id=%s"
+      "host_presence_loop_text": "在线补投任务失败 character_id=%s",
+      "tick_admission_retry": "定时事件写入将重试 tick=%s attempt=%d wait=%ds error=%s"
     },
     "idle_poll_seconds": 1,
     "admission_backoff_base": 2,
     "admission_backoff_exponent_max": 5,
-    "admission_backoff_max_seconds": 30
+    "admission_backoff_max_seconds": 30,
+    "admission_max_attempts": 4
   },
   "plugins": {
     "parameters": {

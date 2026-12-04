@@ -17,7 +17,7 @@ from nyx.enums import (
     Source,
     TickType,
 )
-from nyx.events.bus import EventAdmissionBusyError
+from nyx.events.bus import EventAdmissionBusyError, EventAdmissionWriteTimeout
 from nyx.events.event import internal_event
 from nyx.expression.facade import ExpressionFacade
 from nyx.expression.mutter import should_initiate_chat
@@ -556,29 +556,33 @@ class TickSchedule:
         event = self.root_event_factory(
             EventType.CLOCK_TICK, {"tick_type": tick_type.value}, Source.INTERNAL
         )
-        attempt = 0
+        attempt = 1
+        max_attempts = policy("runtime", "runtime.admission_max_attempts", int)
         while True:
             try:
                 await self.app.bus.publish(event)
                 return
-            except EventAdmissionBusyError:
+            except (EventAdmissionBusyError, EventAdmissionWriteTimeout) as error:
+                if attempt >= max_attempts:
+                    raise
                 delay = min(
                     policy("runtime", "runtime.admission_backoff_base", int)
                     ** min(
-                        attempt,
+                        attempt - 1,
                         policy(
                             "runtime", "runtime.admission_backoff_exponent_max", int
                         ),
                     ),
                     policy("runtime", "runtime.admission_backoff_max_seconds", int),
                 )
-                attempt += 1
                 logging.getLogger(__name__).warning(
-                    "Tick admission lock retry: tick=%s attempt=%d wait=%ds",
+                    policy("runtime", "runtime.copy.tick_admission_retry", str),
                     tick_type.value,
-                    attempt,
+                    attempt + 1,
                     delay,
+                    type(error).__name__,
                 )
+                attempt += 1
                 await asyncio.sleep(delay)
 
     async def step(self, now: float) -> None:

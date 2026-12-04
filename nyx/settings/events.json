@@ -31,6 +31,7 @@
       "publish_text_2": "数据库熔断中，事件未受理",
       "publish_text_3": "数据库锁繁忙，事件未受理",
       "publish_text_4": "事件持久化失败，事件未受理",
+      "admission_write_timeout": "事件写入超时，事务已回滚",
       "publish_many_text": "事件批量持久化失败，事件未受理",
       "drain_text": "事件总线 drain 超时，未完成 delivery 保留待恢复",
       "list_pending_after_text": "pending 游标不属于该 consumer",
@@ -42,9 +43,7 @@
       "validate_routes_text": "事件路由注册不一致: expected={p0}, registered={p1}",
       "append_in_transaction_text": "event_log 未写入 event_id={p0}",
       "append_in_transaction_text_2": "event_id 已存在但内容不一致: {p0}",
-      "announce_committed_text": "event_id 尚未提交: {p0}",
-      "admit_text": "event_log 未写入 event_id={p0}",
-      "admit_text_2": "event_id 已存在但内容不一致: {p0}"
+      "announce_committed_text": "event_id 尚未提交: {p0}"
     }
   },
   "routing": {

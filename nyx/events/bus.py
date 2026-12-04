@@ -76,6 +76,10 @@ class EventAdmissionBusyError(EventAdmissionError):
     """Lock acquisition timed out before any write; the same event can retry."""
 
 
+class EventAdmissionWriteTimeout(EventAdmissionError):
+    """Writing timed out before commit and the transaction rolled back."""
+
+
 class EventBusClosedError(EventAdmissionError):
     """The event bus is quiescing or already closed."""
 
@@ -272,7 +276,7 @@ class EventBus:
 
         try:
             inserted, consumer_ids = await self._admit(event)
-        except asyncio.CancelledError:
+        except (asyncio.CancelledError, EventAdmissionWriteTimeout):
             raise
         except DatabaseLockTimeout as error:
             # Local contention is not evidence that the database is unhealthy.
@@ -587,77 +591,16 @@ class EventBus:
         return [_row_to_event(row) for row in rows]
 
     async def _admit(self, event: Event) -> tuple[bool, tuple[str, ...]]:
-        event_content = json.dumps(
-            event.content, default=str, allow_nan=False, ensure_ascii=False
-        )
-        specs = self._matching_specs(event)
-        consumer_ids = tuple(spec.consumer_id for spec in specs)
-        deadline = asyncio.get_running_loop().time() + _ADMISSION_TIMEOUT_SECONDS
-        try:
-            async with asyncio.timeout(
-                min(self._db.lock_timeout, _ADMISSION_TIMEOUT_SECONDS)
-            ):
-                await self._db.lock.acquire()
-        except TimeoutError as error:
-            raise DatabaseLockTimeout(
-                "Event admission lock acquisition timed out"
-            ) from error
-        try:
-            async with asyncio.timeout_at(deadline):
-                sequence_cursor = await self._execute_locked(
-                    "SELECT COALESCE(MAX(event_seq), 0) + 1 AS event_seq FROM event_log"
-                )
-                sequence_row = await sequence_cursor.fetchone()
-                assert sequence_row is not None
-                insert_cursor = await self._execute_locked(
-                    """INSERT OR IGNORE INTO event_log
-                    (event_seq, id, timestamp, source, type, content, correlation_id)
-                    VALUES (?, ?, ?, ?, ?, ?, ?)""",
-                    (
-                        sequence_row["event_seq"],
-                        event.id,
-                        event.timestamp,
-                        event.source.value,
-                        event.type.value,
-                        event_content,
-                        event.correlation_id,
-                    ),
-                )
-                cursor = await self._execute_locked(
-                    "SELECT content, source, type, correlation_id "
-                    "FROM event_log WHERE id = ?",
-                    (event.id,),
-                )
-                row = await cursor.fetchone()
-                if row is None:
-                    raise RuntimeError(
-                        policy("events", "bus.templates.admit_text", str).format(
-                            p0=event.id
-                        )
-                    )
-                if (
-                    row["content"] != event_content
-                    or row["source"] != event.source.value
-                    or row["type"] != event.type.value
-                    or row["correlation_id"] != event.correlation_id
-                ):
-                    raise ValueError(
-                        policy("events", "bus.templates.admit_text_2", str).format(
-                            p0=event.id
-                        )
-                    )
-                for spec in specs:
-                    await self._insert_delivery_locked(event.id, spec.consumer_id)
-                await asyncio.wait_for(
-                    self._db.conn.commit(), timeout=self._db.operation_timeout
-                )
-                inserted = insert_cursor.rowcount == 1
-                return inserted, consumer_ids
-        except BaseException:
-            await self._db.conn.rollback()
-            raise
-        finally:
-            self._db.lock.release()
+        async with self._db.transaction(write=True):
+            # Waiting for the connection lock leaves the write budget intact.
+            # The transaction wrapper rolls back before this error reaches publish().
+            try:
+                async with asyncio.timeout(_ADMISSION_TIMEOUT_SECONDS):
+                    return await self._append(event)
+            except TimeoutError as error:
+                raise EventAdmissionWriteTimeout(
+                    policy("events", "bus.copy.admission_write_timeout", str)
+                ) from error
 
     async def append_in_transaction(self, event: Event) -> tuple[str, ...]:
         """Append an event while the caller owns the shared DB transaction.
@@ -667,6 +610,12 @@ class EventBus:
         together. Delivery recovery scans the durable rows, so a missed wake
         after commit is harmless.
         """
+        inserted, consumer_ids = await self._append(event)
+        if inserted:
+            self.persisted_count += 1
+        return consumer_ids
+
+    async def _append(self, event: Event) -> tuple[bool, tuple[str, ...]]:
         event_content = json.dumps(
             event.content, default=str, allow_nan=False, ensure_ascii=False
         )
@@ -714,9 +663,7 @@ class EventBus:
             )
         for spec in specs:
             await self._insert_delivery_locked(event.id, spec.consumer_id)
-        if cursor.rowcount == 1:
-            self.persisted_count += 1
-        return tuple(spec.consumer_id for spec in specs)
+        return cursor.rowcount == 1, tuple(spec.consumer_id for spec in specs)
 
     async def is_durable(self, event_id: str) -> bool:
         """Return whether an event row already exists in the durable log."""

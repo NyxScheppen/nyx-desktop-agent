@@ -92,7 +92,10 @@ async def main() -> None:
             await app.activity._execute(activity)  # pyright: ignore[reportPrivateUsage]
             return f"research:activity:{activity.id}"
 
-        first = await start("查《验收小说》的第一段")
+        legacy = "你手边有这段的原文吗？"
+        with patch("nyx.research.service._chat_question_text", return_value=legacy):
+            first = await start("查《验收小说》的第一段")
+            await app.expression.sync_research_questions(research)
         second = await start("查《验收小说》的第二段")
         await app.expression.sync_research_questions(research)
         await app.expression.sync_research_questions(research)
@@ -103,11 +106,17 @@ async def main() -> None:
             events = response.json()
             assert len(events) == 1 and events[0]["type"] == EventType.ASK, events
             assert events[0]["content"]["research_run_id"] == first
+            raw = await app.bus.get_event(events[0]["id"])
+            assert raw is not None and raw.content["content"] == legacy
+            text = events[0]["content"]["content"]
+            assert "《验收小说》的第一段" in text and "《验收小说》的第二段" in text
+            assert "能告诉我第二段的出处吗？" in text
             await outbox.scan()
             assert await outbox.claim() is None, "The question belongs to main chat"
             attempt = events[0]["content"]["attempt_id"]
             pending = (await client.get("/api/questions/pending")).json()["questions"]
             assert len(pending) == 1 and "expires_at" not in pending[0]
+            assert pending[0]["attempt_id"] == attempt and pending[0]["text"] == text
             for _ in range(2):
                 reply = await client.post(
                     "/api/chat",

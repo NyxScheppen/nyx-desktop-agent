@@ -118,6 +118,9 @@
       "run_previous_research_chars_or_items": 5
     },
     "copy": {
+      "chat_question": "我在查这个问题。\n{p0}\n\n{p1}",
+      "chat_question_item": "• {p0}\n{p1}",
+      "chat_question_multiple": "我在找同一出处里的几处资料。\n\n{p0}\n\n手边有哪一处，就先回那一处好了。",
       "settle_text": "研究已结算 run=%s status=%s",
       "run_text": "研究已受理 run=%s origin=%s",
       "resume_text": "研究仍在执行，请等待当前步骤结束",

@@ -142,6 +142,24 @@ def _question_payload(
     }
 
 
+def _research_attempt_id(event: Event) -> str | None:
+    if (
+        event.type is EventType.ASK
+        and event.content.get("kind") == InteractionKind.RESEARCH_QUESTION.value
+    ):
+        attempt_id = event.content.get("attempt_id")
+        if isinstance(attempt_id, str):
+            return attempt_id
+    return None
+
+
+def _with_research_question_text(event: Event, texts: dict[str, str]) -> Event:
+    attempt_id = _research_attempt_id(event)
+    if attempt_id is None or attempt_id not in texts:
+        return event
+    return replace(event, content={**event.content, "content": texts[attempt_id]})
+
+
 class _AnnotationPayload(BaseModel):
     reply_event_id: str = Field(
         ...,
@@ -983,9 +1001,21 @@ def build_app(
     @fast.get("/api/questions/pending")
     async def api_pending_questions() -> dict[str, Any]:
         attempts = await app.expression.pending_questions()
+        texts = (
+            await app.research.chat_question_texts()
+            if app.research and any(
+                attempt.kind is InteractionKind.RESEARCH_QUESTION
+                for attempt in attempts
+            ) else {}
+        )
         return {
             "server_now": time.time(),
-            "questions": [_question_payload(attempt) for attempt in attempts],
+            "questions": [
+                _question_payload(
+                    replace(attempt, text=texts.get(attempt.id, attempt.text))
+                )
+                for attempt in attempts
+            ],
         }
 
     @fast.post("/api/questions/{attempt_id}/pause")
@@ -1244,7 +1274,13 @@ def build_app(
                     409, policy("api", "routes.copy.api_events_log_text", str)
                 )
             after = after[len(prefix) :]
-        return await app.bus.list_events(limit, event_type, correlation_id, after)
+        events = await app.bus.list_events(limit, event_type, correlation_id, after)
+        if app.research is None or not any(
+            _research_attempt_id(event) for event in events
+        ):
+            return events
+        texts = await app.research.chat_question_texts()
+        return [_with_research_question_text(event, texts) for event in events]
 
     @fast.get("/api/research/runs")
     async def api_research_runs(
@@ -1624,6 +1660,10 @@ def build_app(
                     if event is None:
                         yield ": keepalive\n\n"
                         continue
+                    if app.research is not None and _research_attempt_id(event):
+                        event = _with_research_question_text(
+                            event, await app.research.chat_question_texts()
+                        )
                     data = {
                         **event.content,
                         "event_id": event.id,

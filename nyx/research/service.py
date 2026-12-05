@@ -29,6 +29,26 @@ from nyx.types import Activity
 _LOGGER = logging.getLogger(__name__)
 
 
+def _chat_question_text(runs: list[dict[str, Any]]) -> str:
+    topics: dict[str, str] = {}
+    for run in runs:
+        checkpoint = run["activity"]["progress"]["exploration"]
+        topic = (checkpoint.get("initial_question") or run["question"]).strip()
+        topics.setdefault(topic, checkpoint["waiting_question"].strip())
+    if len(topics) == 1:
+        topic, question = next(iter(topics.items()))
+        return policy("research", "service.copy.chat_question", str).format(
+            p0=topic, p1=question
+        )
+    item = policy("research", "service.copy.chat_question_item", str)
+    sections = "\n\n".join(
+        item.format(p0=topic, p1=question) for topic, question in topics.items()
+    )
+    return policy("research", "service.copy.chat_question_multiple", str).format(
+        p0=sections
+    )
+
+
 class _RunCheckpointStore:
     """The shared engine's progress sink, independent of activity/chat cleanup."""
 
@@ -76,7 +96,7 @@ class ResearchService:
 
     async def chat_questions(self) -> dict[str, tuple[str, str]]:
         """Bind waiting research to the first pending question for its source."""
-        questions: dict[str, tuple[str, str]] = {}
+        groups: dict[str, list[dict[str, Any]]] = {}
         by_source: dict[str, str] = {}
         title_pattern = policy(
             "research", "service.question_source_pattern", re.Pattern[str],
@@ -102,11 +122,25 @@ class ResearchService:
                     by_source.get(key) or record.get("chat_attempt_id") or str(uuid4())
                 )
                 by_source[key] = attempt_id
-                questions.setdefault(attempt_id, (question, record["id"]))
+                groups.setdefault(attempt_id, []).append(record)
                 if record.get("chat_attempt_id") != attempt_id:
                     record["chat_attempt_id"] = attempt_id
                     await self.store.save("research_run", record)
-        return questions
+        return {
+            attempt_id: (_chat_question_text(runs), runs[0]["id"])
+            for attempt_id, runs in groups.items()
+        }
+
+    async def chat_question_texts(self) -> dict[str, str]:
+        """Render open questions from their bound runs, including legacy chat events."""
+        groups: dict[str, list[dict[str, Any]]] = {}
+        for run in await self.store.autonomous_research("waiting_user"):
+            attempt_id = run.get("chat_attempt_id")
+            if isinstance(attempt_id, str) and not run.get("cancel_requested"):
+                groups.setdefault(attempt_id, []).append(run)
+        return {
+            attempt_id: _chat_question_text(runs) for attempt_id, runs in groups.items()
+        }
 
     async def accept_chat_answer(self, attempt_id: str, answer: str) -> bool:
         """Save the reply to every still-waiting run linked to this question."""

@@ -88,6 +88,16 @@ class BehaviorStore:
         records = [cast(dict[str, Any], json.loads(row["data"])) for row in rows]
         return [record for record in records if record.get("target_skill") != "reading"]
 
+    async def autonomous_research(self, status: str) -> list[dict[str, Any]]:
+        async with nullcontext() if self.db.in_transaction else self.db.lock:
+            cursor = await self.db.conn.execute(
+                "SELECT data FROM research_run WHERE origin=? AND status=? "
+                "ORDER BY created_at, id",
+                ("desire", status),
+            )
+            rows = await cursor.fetchall()
+        return [cast(dict[str, Any], json.loads(row["data"])) for row in rows]
+
     async def experience_ids(
         self,
         target_skill: str | None = None,

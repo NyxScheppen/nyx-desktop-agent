@@ -50,7 +50,7 @@ export default function MessageBubble({ message, ready, onTyped, onOpenBook, rea
   const [now, setNow] = useState(() => Date.now() / 1000);
   const isWaitingInteraction = message.attempt_id !== undefined &&
     message.question_status === "waiting";
-  const isQuestion = isWaitingInteraction &&
+  const isQuestion = isWaitingInteraction && !message.researchQuestion &&
     (kind === "ask" || kind === "reading_question");
   const isTimedInteraction = isWaitingInteraction && message.expires_at !== undefined;
 

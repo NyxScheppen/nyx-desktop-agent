@@ -31,7 +31,14 @@ from nyx.activity.facade import WebTasksDisabledError
 from nyx.activity.observe import classify_presence
 from nyx.app_context import _App, _Host
 from nyx.character_cards import BUILTIN_CARD
-from nyx.enums import ActivityType, BoundaryResult, EventType, MemoryKind, MemoryType
+from nyx.enums import (
+    ActivityType,
+    BoundaryResult,
+    EventType,
+    InteractionKind,
+    MemoryKind,
+    MemoryType,
+)
 from nyx.eval.acceptance import REPORT_PATH, AcceptanceReport, read_report
 from nyx.events.bus import EventAdmissionError, ReplayComplete
 from nyx.expression.branches import (
@@ -125,7 +132,10 @@ def _question_payload(
         "kind": attempt.kind.value,
         "text": attempt.text,
         "created_at": attempt.created_at,
-        "expires_at": attempt.expires_at,
+        **(
+            {"expires_at": attempt.expires_at}
+            if attempt.kind is not InteractionKind.RESEARCH_QUESTION else {}
+        ),
         "status": attempt.status.value,
         "paused_at": attempt.paused_at,
         "server_now": time.time() if server_now is None else server_now,

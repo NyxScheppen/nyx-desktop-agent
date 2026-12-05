@@ -57,6 +57,7 @@ class ContextMode(StrEnum):
 
 
 class InteractionKind(StrEnum):
+    RESEARCH_QUESTION = "research_question"
     CHAT_ASK = "chat_ask"
     READING_QUESTION = "reading_question"
     INITIATE_CHAT = "initiate_chat"

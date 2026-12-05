@@ -136,7 +136,7 @@ class ActivityStore:
             )
             if (
                 checkpoint.get("state") != "waiting_user"
-                and checkpoint.get("pause_reason") != "provider"
+                and checkpoint.get("pause_reason") not in ("provider", "scope_timeout")
             ):
                 return activity
         return None

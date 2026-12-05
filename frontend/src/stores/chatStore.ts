@@ -39,6 +39,7 @@ export type ChatMessage = {
   photoBranch?: string;
   annotation?: ReplyAnnotation;
   replyToIds?: string[];
+  researchQuestion?: boolean;
   bookId?: string;
   scheduled?: boolean;
   planNudge?: boolean;
@@ -206,7 +207,9 @@ function toChatMessage(e: BackendEvent): ChatMessage | null {
   };
   if (isUser && typeof e.content.photo_id === "string") msg.photoId = e.content.photo_id;
   if (isUser && isReplyAnnotation(e.content.annotation)) msg.annotation = e.content.annotation;
-  if (e.type === "speak" || e.type === "ask") {
+  if (e.type === "ask" && e.content.kind === "research_question") {
+    msg.researchQuestion = true;
+  } else if (e.type === "speak" || e.type === "ask") {
     const inputs = e.content.reply_to_event_ids;
     msg.replyToIds = Array.isArray(inputs) ? inputs as string[] : [e.correlation_id];
   }
@@ -328,7 +331,9 @@ export const useChatStore = create<ChatState>((set, get) => {
       if (e.annotation) msg.annotation = e.annotation;
       if (typeof e.photo_id === "string") msg.photoId = e.photo_id;
     }
-    if (e.event === "speak" || e.event === "ask") {
+    if (e.event === "ask" && e.kind === "research_question") {
+      msg.researchQuestion = true;
+    } else if (e.event === "speak" || e.event === "ask") {
       msg.replyToIds = e.reply_to_event_ids ?? [e.correlation_id];
     }
     if (e.event === "initiate_chat") {
@@ -369,7 +374,7 @@ export const useChatStore = create<ChatState>((set, get) => {
     const now = Date.now() / 1000 + get().serverTimeOffset;
     const messages = get().messages;
     const currentQuestions = messages.filter((message) =>
-      isWaitingQuestion(message, now) && canReplyToQuestion(message, now),
+      !message.researchQuestion && isWaitingQuestion(message, now) && canReplyToQuestion(message, now),
     );
     const hasPending = Object.values(get().pendingReplies).some((item) => item.status !== "dead_letter");
     const selected = get().replyTargetId;
@@ -468,7 +473,13 @@ export const useChatStore = create<ChatState>((set, get) => {
     },
     settleReplyWait,
     addSpeak: finishReply,
-    addAsk: finishReply,
+    addAsk: (e, preloaded) => {
+      if (e.kind === "research_question") {
+        if (append(e, "nyx", "ask", preloaded)) set({ unreadProactive: true });
+      } else {
+        finishReply(e, preloaded);
+      }
+    },
     addThink: (e, preloaded) => append(e, "nyx", "think", preloaded),
     addInitiateChat: (e, preloaded) => {
       if (append(e, "nyx", "initiate_chat", preloaded)) set({ unreadProactive: true });

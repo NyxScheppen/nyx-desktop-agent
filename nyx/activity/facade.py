@@ -179,6 +179,7 @@ class ActivityFacade:
             can_observe=can_observe,
         )
         self._task: asyncio.Task[None] | None = None
+        self._start_lock = asyncio.Lock()
         self._quiescing = False
 
     async def _save_research_progress(self, activity: Activity) -> None:
@@ -210,23 +211,39 @@ class ActivityFacade:
     async def resume_research_activity(
         self,
         record: dict[str, Any],
+        *,
+        wait: bool = True,
     ) -> dict[str, Any]:
-        if self._task is not None and not self._task.done():
-            raise ValueError(
-                policy("activity", "facade.copy.resume_research_activity_text", str)
-            )
-        activity = await self._store.get(record["activity"]["id"])
-        if activity is None or activity.status is not ActivityStatus.PAUSED:
-            raise ValueError(
-                policy("activity", "facade.copy.resume_research_activity_text_2", str)
-            )
-        activity.progress = record["activity"]["progress"]
-        if not await self._lifecycle.start(activity, False, already_claimed=True):
-            raise ValueError(
-                policy("activity", "facade.copy.resume_research_activity_text_3", str)
-            )
-        self._task = asyncio.create_task(self._execute(activity))
-        await self._task
+        async with self._start_lock:
+            if (
+                self._quiescing
+                or (self._task is not None and not self._task.done())
+                or await self.get_current() is not None
+            ):
+                if not wait:
+                    return {"run_id": record["id"], "status": "paused"}
+                raise ValueError(
+                    policy("activity", "facade.copy.resume_research_activity_text", str)
+                )
+            activity = await self._store.get(record["activity"]["id"])
+            if activity is None or activity.status is not ActivityStatus.PAUSED:
+                raise ValueError(
+                    policy(
+                        "activity", "facade.copy.resume_research_activity_text_2", str
+                    )
+                )
+            activity.progress = record["activity"]["progress"]
+            if not await self._lifecycle.start(activity, False, already_claimed=True):
+                raise ValueError(
+                    policy(
+                        "activity", "facade.copy.resume_research_activity_text_3", str
+                    )
+                )
+            task = asyncio.create_task(self._execute(activity))
+            self._task = task
+        if not wait:
+            return {"run_id": record["id"], "status": "deciding"}
+        await task
         if self.research is None:
             raise RuntimeError(
                 policy("activity", "facade.copy.resume_research_activity_text_4", str)
@@ -237,6 +254,24 @@ class ActivityFacade:
             "run_id": record["id"],
             "status": current["status"],
         }
+
+    async def resume_pending_research(self, now: float) -> None:
+        if (
+            self.research is None
+            or self._quiescing
+            or (self._task is not None and not self._task.done())
+            or await self.get_current() is not None
+        ):
+            return
+        for record in await self.research.store.autonomous_research("paused"):
+            due = record.get("resume_requested_at")
+            if (
+                isinstance(due, (int, float))
+                and due <= now
+                and not record.get("cancel_requested")
+            ):
+                await self.resume_research_activity(record, wait=False)
+                return
 
     # ---- 事件入口 ----
 
@@ -520,11 +555,12 @@ class ActivityFacade:
     # ---- 内部 ----
 
     async def _maybe_start_activity(self) -> None:
-        if self._quiescing:
-            return
-        if self._task is not None and self._task.done():
-            await self.recover_stale_running()
-        self._task = await self._starter.start_next_if_idle(self._task)
+        async with self._start_lock:
+            if self._quiescing:
+                return
+            if self._task is not None and self._task.done():
+                await self.recover_stale_running()
+            self._task = await self._starter.start_next_if_idle(self._task)
 
     async def _execute(self, activity: Activity) -> None:
         task_id = activity.progress.get("task_id")
@@ -546,6 +582,21 @@ class ActivityFacade:
                     await self._store.update(
                         replace(activity, status=ActivityStatus.PAUSED)
                     )
+                    if (
+                        result["status"] == "waiting_user"
+                        and self.research.publish_chat_questions is not None
+                    ):
+                        try:
+                            await self.research.publish_chat_questions()
+                        except Exception:
+                            _logger.exception(
+                                policy(
+                                    "research",
+                                    "engine.copy.chat_question_publish_failed",
+                                    str,
+                                ),
+                                result["run_id"],
+                            )
                     return
                 if result.get("error"):
                     raise ValueError(result["error"])

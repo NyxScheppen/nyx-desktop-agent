@@ -64,12 +64,15 @@ async def on_user_message(app: Any, event: Event) -> None:
 
 
 async def _handle_user_message(app: Any, event: Event) -> None:
+    expression = getattr(app, "expression", None)
+    research = getattr(app, "research", None)
+    if isinstance(expression, ExpressionFacade) and research is not None:
+        await expression.record_research_reply(event, research)
     previous = await app.bus.list_events(correlation_id=event.correlation_id)
     if any(item.type in (EventType.SPEAK, EventType.ASK) for item in previous):
         await app.expression._archive_user_reply(event.id)
         return
     await app.record_user_online(event.timestamp)
-    expression = getattr(app, "expression", None)
     if isinstance(expression, ExpressionFacade):
         if await expression.record_without_reply(event):
             return
@@ -201,6 +204,9 @@ async def on_mutter_check(app: Any, event: Event) -> None:
 async def on_initiate_chat_check(app: Any, event: Event) -> None:
     """Consume an initiative check tick."""
     _require_tick(event, TickType.INITIATE_CHAT_CHECK)
+    research = getattr(app, "research", None)
+    if research is not None and isinstance(app.expression, ExpressionFacade):
+        await app.expression.sync_research_questions(research)
     await check_initiate_chat(app)
 
 
@@ -286,7 +292,10 @@ async def _run_occurrence(
         _log_initiative(outcome, item.id)
         return None
 
-    busy = bool(await app.expression.pending_questions() or await service.busy())
+    busy = bool(
+        await app.expression.pending_questions(blocking_only=True)
+        or await service.busy()
+    )
     can_initiate = app.can_initiate()
     if item.origin == "autonomous" and (busy or not can_initiate):
         _log_initiative("waiting_for_chat", item.id)
@@ -393,7 +402,11 @@ async def _check_desire_chat(app: Any, service: Initiative | None) -> None:
         Callable[[], Awaitable[list[Any]]] | None,
         getattr(app.expression, "pending_questions", None),
     )
-    if callable(pending_method) and await pending_method():
+    if isinstance(app.expression, ExpressionFacade):
+        pending = await app.expression.pending_questions(blocking_only=True)
+    else:
+        pending = await pending_method() if callable(pending_method) else []
+    if pending:
         _log_initiative("waiting_question", None)
         return
     if service is not None and await service.busy():
@@ -611,6 +624,8 @@ class TickSchedule:
             await self._publish(TickType.REFLECTION_CHECK)
             self.last_reflect = now
         await app.expression.check_timeouts(now)
+        if getattr(app, "research", None) is not None:
+            await app.activity.resume_pending_research(now)
 
 
 async def tick_loop(

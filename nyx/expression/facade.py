@@ -87,6 +87,7 @@ from nyx.memory.facade import MemoryFacade
 from nyx.memory.retrieval import EmbedFn, cosine
 from nyx.planning import PLAN_NUDGE_ORIGIN, PlanNudge
 from nyx.policy import PolicyError, policy
+from nyx.research.service import ResearchService
 from nyx.tools.registry import ToolRegistry
 from nyx.types import (
     Activity,
@@ -593,7 +594,7 @@ class ExpressionFacade:
             not self._llm.can_initiate()
             or self.user_reply_lock.locked()
             or await service.busy()
-            or await self.pending_questions()
+            or await self.pending_questions(blocking_only=True)
         ):
             return False
         state = await self._inner_life.get_state()
@@ -632,7 +633,7 @@ class ExpressionFacade:
                 not self._llm.can_initiate()
                 or tuple(self._history) != history
                 or await service.busy()
-                or await self.pending_questions()
+                or await self.pending_questions(blocking_only=True)
             ):
                 return False
             if decision == "recorded":
@@ -1362,7 +1363,7 @@ class ExpressionFacade:
             ):
                 raise InitiationSkipped
         if attempt is not None and (
-            await service.busy() or await self.pending_questions()
+            await service.busy() or await self.pending_questions(blocking_only=True)
         ):
             raise InitiationSkipped
 
@@ -1505,11 +1506,67 @@ class ExpressionFacade:
                 )
         return attempt
 
-    async def pending_questions(self) -> list[InteractionAttempt]:
+    async def sync_research_questions(self, research: ResearchService) -> None:
+        store = self._interaction_store
+        if store is None:
+            return
+        async with research.question_sync_lock:
+            questions = await research.chat_questions()
+            for attempt in await store.list_waiting():
+                if (
+                    attempt.kind is InteractionKind.RESEARCH_QUESTION
+                    and attempt.id not in questions
+                ):
+                    await store.close_research_question(attempt.id)
+            for attempt_id, (text, run_id) in questions.items():
+                if await store.get(attempt_id) is not None:
+                    continue
+                now = time.time()
+                attempt = InteractionAttempt(
+                    id=attempt_id, kind=InteractionKind.RESEARCH_QUESTION,
+                    source_id=run_id, correlation_id=attempt_id,
+                    text=text, created_at=now, expires_at=now,
+                )
+                event = _ask_event(text, attempt_id, attempt_id, attempt.kind, None)
+                event.content["research_run_id"] = run_id
+                await self._commit_attempt_event(attempt, event)
+
+    async def record_research_reply(
+        self, event: Event, research: ResearchService,
+    ) -> None:
+        store = self._interaction_store
+        target = event.content.get("reply_to")
+        answer = event.content.get("message")
+        if store is None or not isinstance(target, str) or not isinstance(answer, str):
+            return
+        if not answer.strip():
+            return
+        async with research.question_sync_lock, store.db.transaction(write=True):
+            attempt = await store.get(target)
+            if attempt is None or attempt.kind is not InteractionKind.RESEARCH_QUESTION:
+                return
+            claimed = await store.claim_reply(
+                event.id, target, reply_at=event.timestamp
+            )
+            if claimed is None or claimed.status is InteractionStatus.ANSWERED:
+                return
+            if await research.accept_chat_answer(target, answer):
+                await store.finish_answer(target, event.id)
+            else:
+                await store.release_claim(target, event.id)
+                await store.close_research_question(target)
+
+    async def pending_questions(
+        self, *, blocking_only: bool = False,
+    ) -> list[InteractionAttempt]:
         """Return durable unanswered prompts for restoring the chat UI."""
         if self._interaction_store is None:
             return []
-        return await self._interaction_store.list_waiting()
+        waiting = await self._interaction_store.list_waiting()
+        if blocking_only:
+            return [item for item in waiting
+                    if item.kind is not InteractionKind.RESEARCH_QUESTION]
+        return waiting
 
     async def restore_history(self) -> None:
         """Restore the bounded expression history from the durable event log."""
@@ -1870,6 +1927,7 @@ class ExpressionFacade:
             if quoted_initiative is not None and quoted_initiative.kind in (
                 InteractionKind.INITIATE_CHAT,
                 InteractionKind.SCHEDULED,
+                InteractionKind.RESEARCH_QUESTION,
             ):
                 # Supply the actual quoted prompt even if it fell out of local history.
                 temporal_context += "\n\n" + build_initiative_record(
@@ -2244,7 +2302,7 @@ class ExpressionFacade:
                 and service
                 and (
                     await service.busy()
-                    or await self.pending_questions()
+                    or await self.pending_questions(blocking_only=True)
                     or not self._llm.can_initiate()
                 )
             )
@@ -2539,10 +2597,11 @@ def _ask_event(
     attempt_id: str,
     correlation_id: str,
     kind: InteractionKind,
-    expires_at: float,
+    expires_at: float | None,
 ):
     event = internal_text_event(EventType.ASK, text, correlation_id)
     event.content["attempt_id"] = attempt_id
     event.content["kind"] = kind.value
-    event.content["expires_at"] = expires_at
+    if expires_at is not None:
+        event.content["expires_at"] = expires_at
     return event

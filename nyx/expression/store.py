@@ -113,10 +113,12 @@ class ExpressionInteractionStore:
                 return owned
             if reply_to is None:
                 cursor = await self._db.conn.execute(
-                    "SELECT * FROM expression_interaction_attempt WHERE status=? "
+                    "SELECT * FROM expression_interaction_attempt "
+                    "WHERE status=? AND kind<>? "
                     "AND (kind<>? OR paused_at IS NOT NULL OR expires_at>?) "
                     "ORDER BY created_at DESC, id DESC LIMIT 2",
                     (InteractionStatus.WAITING.value,
+                     InteractionKind.RESEARCH_QUESTION.value,
                      InteractionKind.INITIATE_CHAT.value,
                      reply_at if reply_at is not None else time.time()),
                 )
@@ -201,10 +203,11 @@ class ExpressionInteractionStore:
             cursor = await self._db.conn.execute(
                 "SELECT id FROM expression_interaction_attempt "
                 "WHERE (status = ? OR (status = ? AND answer_event_id IS NULL)) "
-                "AND expires_at <= ? "
+                "AND expires_at <= ? AND kind<>? "
                 "AND paused_at IS NULL "
                 "ORDER BY expires_at ASC, id ASC LIMIT 1",
-                (InteractionStatus.WAITING.value, InteractionStatus.CLAIMED.value, now),
+                (InteractionStatus.WAITING.value, InteractionStatus.CLAIMED.value, now,
+                 InteractionKind.RESEARCH_QUESTION.value),
             )
             row = await cursor.fetchone()
             target = row["id"] if row is not None else None
@@ -350,6 +353,18 @@ class ExpressionInteractionStore:
             )
             rows = await cursor.fetchall()
         return [_row_to_attempt(row) for row in rows]
+
+    async def close_research_question(self, attempt_id: str) -> None:
+        async with self._operation() as should_commit:
+            await self._db.conn.execute(
+                "UPDATE expression_interaction_attempt SET status=? "
+                "WHERE id=? AND kind=? AND status=?",
+                (InteractionStatus.EXPIRED.value, attempt_id,
+                 InteractionKind.RESEARCH_QUESTION.value,
+                 InteractionStatus.WAITING.value),
+            )
+            if should_commit:
+                await self._db.conn.commit()
 
     async def has_open_initiative(self) -> bool:
         async with self._operation():

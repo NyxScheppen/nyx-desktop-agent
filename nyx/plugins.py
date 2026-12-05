@@ -612,7 +612,12 @@ async def _start_activity(ctx: PluginContext) -> None:
 
 
 async def _start_expression(ctx: PluginContext) -> None:
-    await cast(ExpressionFacade, ctx.get("expression")).restore_history()
+    expression = cast(ExpressionFacade, ctx.get("expression"))
+    research = cast(ResearchService, ctx.get("research"))
+    research.publish_chat_questions = partial(
+        expression.sync_research_questions, research
+    )
+    await expression.restore_history()
 
 
 async def _quiesce_activity(ctx: PluginContext) -> None:

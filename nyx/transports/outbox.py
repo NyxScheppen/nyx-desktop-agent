@@ -70,7 +70,13 @@ class TransportOutbox:
                     json.loads(row["input_content"]).get("transport") == "paired_device"
                 ):
                     continue
-                text = json.loads(row["content"]).get("content")
+                content = json.loads(row["content"])
+                if (
+                    row["type"] == EventType.ASK
+                    and content.get("kind") == InteractionKind.RESEARCH_QUESTION.value
+                ):
+                    continue
+                text = content.get("content")
                 if isinstance(text, str) and text.strip():
                     await conn.execute(
                         "INSERT OR IGNORE INTO transport_outbox "

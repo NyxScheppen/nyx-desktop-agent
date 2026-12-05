@@ -98,7 +98,7 @@ export type TextEventType =
 export type TextEvent<T extends TextEventType> = SseBase & {
   event: T;
   content: string;
-  kind?: "chat_ask" | "reading_question" | "initiate_chat" | "scheduled";
+  kind?: "chat_ask" | "reading_question" | "initiate_chat" | "scheduled" | "research_question";
   book_id?: string;
   schedule_id?: string;
   plan_id?: string;
@@ -150,10 +150,10 @@ export type QuestionStatus = "waiting" | "claimed" | "answered" | "expired" | "f
 
 export type PendingQuestion = {
   attempt_id: string;
-  kind: "chat_ask" | "reading_question" | "initiate_chat" | "scheduled";
+  kind: "chat_ask" | "reading_question" | "initiate_chat" | "scheduled" | "research_question";
   text: string;
   created_at: number;
-  expires_at: number;
+  expires_at?: number;
   status: QuestionStatus;
   paused_at: number | null;
   server_now: number;
@@ -343,6 +343,7 @@ export function parseSseEvent(type: string, data: unknown): SseEvent | null {
           ...base,
           event: type,
           content: data.content,
+          ...(data.kind === "research_question" ? { kind: data.kind } : {}),
           ...(typeof data.book_id === "string" ? { book_id: data.book_id } : {}),
           ...(typeof data.schedule_id === "string" ? { schedule_id: data.schedule_id } : {}),
           ...(typeof data.plan_id === "string" ? { plan_id: data.plan_id } : {}),

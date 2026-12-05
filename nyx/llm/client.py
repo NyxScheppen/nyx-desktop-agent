@@ -3,8 +3,10 @@ from __future__ import annotations
 import asyncio
 import os
 import threading
+import time
 import uuid
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
 
 if TYPE_CHECKING:
@@ -77,6 +79,13 @@ class InitiationSkipped(Exception):
     """A queued proactive turn lost foreground admission before its SDK call."""
 
 
+@dataclass
+class LlmCallTiming:
+    queue_seconds: float = 0.0
+    request_seconds: float = 0.0
+    request_started: bool = False
+
+
 class LlmClient:
     """全项目唯一 LLM 出口。持有 LangChain model 与 model 名，负责调用。"""
 
@@ -85,10 +94,13 @@ class LlmClient:
         model: BaseChatModel | None,
         model_name: str,
         model_factory: Callable[[], BaseChatModel] | None = None,
+        single_attempt_factory: Callable[[], BaseChatModel] | None = None,
     ) -> None:
         self._model = model
         self._model_name = model_name
         self._model_factory = model_factory
+        self._single_attempt_factory = single_attempt_factory
+        self._single_attempt_model: BaseChatModel | None = None
         self._model_lock = threading.Lock()
         self._call_lock = asyncio.Lock()
         self.can_initiate: Callable[[], bool] = lambda: True
@@ -111,7 +123,7 @@ class LlmClient:
                 )
             )
 
-        def create_model() -> BaseChatModel:
+        def create_model(max_retries: int = config.max_retries) -> BaseChatModel:
             from pydantic import SecretStr
 
             return ChatOpenAI(
@@ -119,11 +131,14 @@ class LlmClient:
                 api_key=SecretStr(api_key),
                 base_url=base_url,
                 timeout=config.timeout,
-                max_retries=config.max_retries,
+                max_retries=max_retries,
                 temperature=config.temperature,
             )
 
-        return cls(None, model_name=config.model, model_factory=create_model)
+        return cls(
+            None, model_name=config.model, model_factory=create_model,
+            single_attempt_factory=lambda: create_model(max_retries=0),
+        )
 
     def _get_model(self) -> BaseChatModel:
         if self._model is not None:
@@ -138,7 +153,59 @@ class LlmClient:
 
     def fork(self) -> "LlmClient":
         """Share the lazy SDK model, while keeping a role-local FIFO call lock."""
-        return LlmClient(self._model, self._model_name, self._get_model)
+        return LlmClient(
+            self._model, self._model_name, self._get_model,
+            self._single_attempt_factory,
+        )
+
+    async def _invoke(
+        self,
+        messages: list[LlmMessage],
+        kwargs: dict[str, Any],
+        output_type: str,
+        timing: LlmCallTiming | None,
+    ) -> AIMessage:
+        proactive = output_type in {
+            "initiate_chat", "initiate_chat_match", "reading_followup", "mutter_wander",
+            "reading_mutter", "question_knowledge", "question_personal",
+            "question_reflective", "quote_question",
+        }
+        queued_at = time.monotonic()
+        try:
+            async with self._call_lock:
+                if timing is not None:
+                    timing.queue_seconds = time.monotonic() - queued_at
+                if proactive and not self.can_initiate():
+                    raise InitiationSkipped()
+                if timing is not None and self._single_attempt_factory is not None:
+                    if self._single_attempt_model is None:
+                        self._single_attempt_model = await asyncio.to_thread(
+                            self._single_attempt_factory
+                        )
+                    model = self._single_attempt_model
+                else:
+                    model = self._model
+                    if model is None:
+                        model = await asyncio.to_thread(self._get_model)
+                if proactive and not self.can_initiate():
+                    raise InitiationSkipped()
+                started = time.monotonic()
+                if timing is not None:
+                    timing.request_started = True
+                try:
+                    return await model.ainvoke(
+                        [_to_lc(message) for message in messages], **kwargs
+                    )
+                finally:
+                    if timing is not None:
+                        timing.request_seconds = time.monotonic() - started
+        finally:
+            if (
+                timing is not None
+                and not timing.request_started
+                and not timing.queue_seconds
+            ):
+                timing.queue_seconds = time.monotonic() - queued_at
 
     async def complete(
         self,
@@ -149,6 +216,7 @@ class LlmClient:
         correlation_id: str,
         json_mode: bool = False,
         tools: list[dict[str, Any]] | None = None,
+        single_attempt_timing: LlmCallTiming | None = None,
     ) -> LLMOutput:
         prompt_messages = [
             LlmMessage(role=message["role"], content=message["content"])
@@ -159,28 +227,9 @@ class LlmClient:
             kwargs["response_format"] = {"type": "json_object"}
         if tools:
             kwargs["tools"] = tools  # OpenAI 兼容 function calling 工具定义
-        async with self._call_lock:
-            proactive = output_type in {
-                "initiate_chat",
-                "initiate_chat_match",
-                "reading_followup",
-                "mutter_wander",
-                "reading_mutter",
-                "question_knowledge",
-                "question_personal",
-                "question_reflective",
-                "quote_question",
-            }
-            if proactive and not self.can_initiate():
-                raise InitiationSkipped()
-            model = self._model
-            if model is None:
-                model = await asyncio.to_thread(self._get_model)
-            if proactive and not self.can_initiate():
-                raise InitiationSkipped()
-            response = await model.ainvoke(
-                [_to_lc(message) for message in prompt_messages], **kwargs
-            )
+        response = await self._invoke(
+            prompt_messages, kwargs, output_type, single_attempt_timing
+        )
         content = response.content
         if not isinstance(content, str):
             raise RuntimeError(

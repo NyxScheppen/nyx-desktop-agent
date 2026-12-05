@@ -4,6 +4,11 @@
     "_MAX_SEARCHES": 4,
     "_MAX_SOURCES": 6,
     "_MAX_SECONDS": 120,
+    "scope_attempt_seconds": 45,
+    "scope_checkpoint_seconds": 5,
+    "scope_max_retries": 2,
+    "scope_retry_delay_seconds": 30,
+    "question_source_instruction": "\n需要询问用户时，可附带 source 字符串，填写缺失资料的正式名称或稳定 URL。同一作品使用同一书名，不把场景、段落或问题措辞写进 source。只在确知出处标识时填写。",
     "_MAX_TOKENS": 30000,
     "_DECISION_RETRIES": 2,
     "_SOURCE_TEXT_MAX_CHARS": 6000,
@@ -79,6 +84,9 @@
       "summarize_text_5": "研究结论未通过证据支持校验",
       "validate_decision_text_2": "finish.unresolved_questions 必须是字符串数组",
       "run_text_2": "探索执行超时，已保留已提交进度",
+      "scope_timeout": "研究范围判断超时，已保留进度",
+      "scope_timing": "研究范围判断 run=%s queue_seconds=%.3f request_seconds=%.3f retries=%d status=%s",
+      "chat_question_publish_failed": "研究追问暂未发布，将在下次检查时补发 run=%s",
       "summarize_text_6": "本次未找到相关且可读取的资料",
       "invoke_text_2": "研究节点结束 run=%s node=%s status=%s",
       "call_tool_text": "正文抓取失败或为空，禁止使用搜索摘要",
@@ -99,6 +107,7 @@
     "rate_limit_hours": 1
   },
   "service": {
+    "question_source_pattern": "《([^》]+)》",
     "parameters": {
       "deep_research_summary_chars_or_items": 300,
       "deep_research_compact_error_chars_or_items": 500,

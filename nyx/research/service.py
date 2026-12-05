@@ -3,10 +3,13 @@
 import asyncio
 import hashlib
 import logging
+import re
 import time
+import unicodedata
 from collections.abc import Awaitable, Callable
 from dataclasses import asdict
 from typing import Any, cast
+from uuid import uuid4
 
 from nyx.behavior.context import behavior_context, tool_execution_id
 from nyx.behavior.service import BehaviorService
@@ -19,7 +22,7 @@ from nyx.events.event import internal_event
 from nyx.llm.client import LlmClient
 from nyx.memory.facade import MemoryFacade
 from nyx.policy import policy
-from nyx.research.engine import ResearchEngine, ResearchWaiting
+from nyx.research.engine import ResearchEngine, ResearchScopeTimeout, ResearchWaiting
 from nyx.tools.registry import ToolRegistry
 from nyx.types import Activity
 
@@ -62,12 +65,85 @@ class ResearchService:
         self._locks: dict[str, asyncio.Lock] = {}
         self._tasks: dict[str, asyncio.Task[Any]] = {}
         self._cancel_requested: set[str] = set()
+        self.question_sync_lock = asyncio.Lock()
+        self.publish_chat_questions: Callable[[], Awaitable[None]] | None = None
         self.resume_activity: (
             Callable[[dict[str, Any]], Awaitable[dict[str, Any]]] | None
         ) = None
 
     def cancellation_requested(self, run_id: str) -> bool:
         return run_id in self._cancel_requested
+
+    async def chat_questions(self) -> dict[str, tuple[str, str]]:
+        """Bind waiting research to the first pending question for its source."""
+        questions: dict[str, tuple[str, str]] = {}
+        by_source: dict[str, str] = {}
+        title_pattern = policy(
+            "research", "service.question_source_pattern", re.Pattern[str],
+        )
+        async with self.store.db.transaction(write=True):
+            for record in await self.store.autonomous_research("waiting_user"):
+                if record.get("cancel_requested") or record["id"] in self._tasks:
+                    continue
+                checkpoint = record["activity"]["progress"]["exploration"]
+                question = checkpoint["waiting_question"]
+                titles = (
+                    title_pattern.findall(question)
+                    or title_pattern.findall(record["question"])
+                )
+                source = checkpoint.get("waiting_source") or question
+                if titles:
+                    source = titles[0]
+                key = "".join(
+                    char for char in unicodedata.normalize("NFKC", source).casefold()
+                    if char.isalnum()
+                )
+                attempt_id = (
+                    by_source.get(key) or record.get("chat_attempt_id") or str(uuid4())
+                )
+                by_source[key] = attempt_id
+                questions.setdefault(attempt_id, (question, record["id"]))
+                if record.get("chat_attempt_id") != attempt_id:
+                    record["chat_attempt_id"] = attempt_id
+                    await self.store.save("research_run", record)
+        return questions
+
+    async def accept_chat_answer(self, attempt_id: str, answer: str) -> bool:
+        """Save the reply to every still-waiting run linked to this question."""
+        accepted = False
+        for record in await self.store.autonomous_research("waiting_user"):
+            if (
+                record.get("chat_attempt_id") == attempt_id
+                and not record.get("cancel_requested")
+            ):
+                await self._record_answer(record, answer, from_chat=True)
+                accepted = True
+        return accepted
+
+    async def _record_answer(
+        self, record: dict[str, Any], answer: str, *, from_chat: bool = False,
+    ) -> None:
+        checkpoint = record["activity"]["progress"]["exploration"]
+        checkpoint["actions"].append(
+            {
+                "name": "user_answer",
+                "text": answer,
+                "question": checkpoint.pop("waiting_question"),
+                "status": "success",
+                "ok": True,
+                "completed_at": time.time(),
+            }
+        )
+        checkpoint.pop("waiting_source", None)
+        checkpoint["state"] = "deciding"
+        checkpoint["question"] += (
+            policy("research", "service.copy.resume_text_3", str) + answer
+        )
+        record.pop("chat_attempt_id", None)
+        record["status"] = "paused" if from_chat else "deciding"
+        if from_chat:
+            record["resume_requested_at"] = time.time()
+        await self.store.save("research_run", record)
 
     async def recover(self) -> None:
         """Expose abandoned workers as resumable; never silently restart research."""
@@ -371,13 +447,14 @@ class ResearchService:
             notify_progress=progress,
         )
         paused_checkpoint = activity.progress.get("exploration", {})
-        if paused_checkpoint.pop("pause_reason", None) == "provider":
+        if paused_checkpoint.pop("pause_reason", None) in ("provider", "scope_timeout"):
             record.pop("last_error", None)
         try:
             result = await engine.run(activity)
             record["status"] = "completed"
         except ResearchWaiting as waiting:
             record["status"] = "waiting_user"
+            record.pop("resume_requested_at", None)
             await self.store.save("research_run", record)
             await progress(activity)
             return {
@@ -386,6 +463,18 @@ class ResearchService:
                 "question": str(waiting),
                 "notice": policy("research", "service.copy.run_text_2", str),
             }
+        except ResearchScopeTimeout as error:
+            activity.progress["exploration"]["pause_reason"] = "scope_timeout"
+            record.update(
+                status="paused", last_error=str(error), activity=asdict(activity)
+            )
+            if origin == "desire":
+                record["resume_requested_at"] = time.time() + policy(
+                    "research", "engine.scope_retry_delay_seconds", float
+                )
+            await self.store.save("research_run", record)
+            await progress(activity)
+            return {"run_id": run_id, "status": "paused"}
         except asyncio.CancelledError:
             if run_id not in self._cancel_requested:
                 record["status"] = "paused"
@@ -402,6 +491,7 @@ class ResearchService:
         except Exception as error:
             checkpoint = activity.progress["exploration"]
             if checkpoint.get("pause_reason") == "provider":
+                record.pop("resume_requested_at", None)
                 record.update(
                     status="paused",
                     last_error=policy("research", "engine.copy.provider_paused", str),
@@ -416,6 +506,7 @@ class ResearchService:
                 "summary": policy("research", "service.copy.run_text_5", str),
                 "actions": activity.progress.get("exploration", {}).get("actions", []),
             }
+        record.pop("resume_requested_at", None)
         result = await self._settle(record, activity, result)
         await progress(activity)
         return result
@@ -468,7 +559,7 @@ class ResearchService:
         if run_id in self._tasks:
             raise ValueError(policy("research", "service.copy.resume_text", str))
         lock = self._locks.setdefault(run_id, asyncio.Lock())
-        async with lock:
+        async with lock, self.store.db.transaction(write=True):
             record = await self.store.get("research_run", run_id)
             if record is None:
                 raise ValueError(policy("research", "service.copy.resume_text_2", str))
@@ -479,23 +570,7 @@ class ResearchService:
                     raise ValueError(
                         policy("research", "service.copy.resume_text_4", str)
                     )
-                checkpoint = record["activity"]["progress"]["exploration"]
-                checkpoint["actions"].append(
-                    {
-                        "name": "user_answer",
-                        "text": answer,
-                        "question": checkpoint["waiting_question"],
-                        "status": "success",
-                        "ok": True,
-                        "completed_at": time.time(),
-                    }
-                )
-                checkpoint["state"] = "deciding"
-                checkpoint["question"] += (
-                    policy("research", "service.copy.resume_text_3", str) + answer
-                )
-                record["status"] = "deciding"
-                await self.store.save("research_run", record)
+                await self._record_answer(record, answer)
         if record["origin"] == "desire" and self.resume_activity is not None:
             return await self.resume_activity(record)
         return await self.run(

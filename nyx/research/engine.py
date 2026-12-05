@@ -15,17 +15,18 @@ from urllib.parse import urlparse
 
 from langgraph.errors import NodeCancelledError
 from langgraph.graph import END, StateGraph
+from openai import APITimeoutError
 
 from nyx.config import ExplorationConfig
 from nyx.db import DATABASE_ERRORS
 from nyx.enums import MemoryKind
 from nyx.eval.evaluator import Evaluator
 from nyx.events.event import SECONDS_PER_HOUR
-from nyx.llm.client import LlmClient
+from nyx.llm.client import LlmCallTiming, LlmClient
 from nyx.memory.facade import MemoryFacade, build_source_topic
 from nyx.policy import policy
 from nyx.tools.registry import ToolRegistry
-from nyx.types import Activity
+from nyx.types import Activity, LlmMessage
 
 _MAX_STEPS = policy("research", "engine._MAX_STEPS", int)
 _MAX_SEARCHES = policy("research", "engine._MAX_SEARCHES", int)
@@ -64,6 +65,10 @@ class ResearchState(TypedDict):
 
 class ResearchWaiting(Exception):
     """A durable user question pauses execution without settling the research."""
+
+
+class ResearchScopeTimeout(TimeoutError):
+    """A scope request can be retried at its saved checkpoint."""
 
 
 class _InvalidResearchOutput(ValueError):
@@ -131,12 +136,16 @@ class ResearchEngine:
             remaining = self._max_seconds - float(checkpoint["elapsed_seconds"])
             if remaining <= 0:
                 raise TimeoutError(policy("research", "engine.copy.run_text", str))
-            async with asyncio.timeout(remaining):
+            self._deadline = time.monotonic() + remaining
+            async with asyncio.timeout_at(self._deadline):
                 return await self._run(activity, checkpoint)
         except asyncio.CancelledError:
             await self._save_checkpoint(activity, checkpoint)
             raise
         except ResearchWaiting:
+            await self._save_checkpoint(activity, checkpoint)
+            raise
+        except ResearchScopeTimeout:
             await self._save_checkpoint(activity, checkpoint)
             raise
         except DATABASE_ERRORS:
@@ -220,6 +229,8 @@ class ResearchEngine:
                 checkpoint["next_action"] = {
                     "action": "ask_user", "question": question, "reason": reason
                 }
+                if isinstance(assessment.get("source"), str):
+                    checkpoint["next_action"]["source"] = assessment["source"]
             return await saved()
 
         def route(_state: ResearchState) -> str:
@@ -356,6 +367,9 @@ class ResearchEngine:
                 raise ValueError(policy("research", "engine.copy.ask_user_text", str))
             question = question.strip()
             checkpoint["waiting_question"] = question
+            source = checkpoint["next_action"].get("source")
+            if isinstance(source, str) and source.strip():
+                checkpoint["waiting_source"] = source.strip()
             checkpoint["state"] = "waiting_user"
             checkpoint["actions"].append(
                 {
@@ -1075,21 +1089,65 @@ class ResearchEngine:
         canon = self._canon + "\n\n" if include_canon else ""
         skill_chars = policy("behavior", "service.parameters.validate_value_limit", int)
         skill = str(checkpoint.get("skill_fragment", ""))[:skill_chars]
-        output = await self._llm.complete(
-            [
-                {
-                    "role": "system",
-                    "content": canon + skill + "\n\n"
-                    + instruction
-                    + policy("research", "engine.copy.ask_once_text_2", str),
-                },
-                {"role": "user", "content": json.dumps(data, ensure_ascii=False)},
-            ],
-            module="activity",
-            output_type=f"exploration_{stage}",
-            correlation_id=_correlation_id(activity),
-            json_mode=True,
-        )
+        if stage in ("scope", "decide"):
+            instruction += policy("research", "engine.question_source_instruction", str)
+        messages: list[LlmMessage] = [
+            {
+                "role": "system",
+                "content": canon + skill + "\n\n"
+                + instruction
+                + policy("research", "engine.copy.ask_once_text_2", str),
+            },
+            {"role": "user", "content": json.dumps(data, ensure_ascii=False)},
+        ]
+        if stage == "scope":
+            reserve = policy("research", "engine.scope_checkpoint_seconds", float)
+            available = self._deadline - time.monotonic() - reserve
+            timeout = min(
+                available, policy("research", "engine.scope_attempt_seconds", float)
+            )
+            message = policy("research", "engine.copy.scope_timeout", str)
+            if timeout <= 0:
+                raise TimeoutError(message)
+            timing = LlmCallTiming()
+            attempts = checkpoint.setdefault("scope_attempts", [])
+            status = "interrupted"
+            try:
+                async with asyncio.timeout(timeout):
+                    output = await self._llm.complete(
+                        messages, module="activity", output_type="exploration_scope",
+                        correlation_id=_correlation_id(activity), json_mode=True,
+                        single_attempt_timing=timing,
+                    )
+                status = "success"
+            except (TimeoutError, APITimeoutError) as error:
+                status = "timeout"
+                remaining = self._deadline - time.monotonic()
+                max_retries = policy("research", "engine.scope_max_retries", int)
+                if len(attempts) < max_retries and remaining > reserve:
+                    raise ResearchScopeTimeout(message) from error
+                raise TimeoutError(message) from error
+            except Exception:
+                status = "failed"
+                raise
+            finally:
+                attempts.append({
+                    "queue_seconds": timing.queue_seconds,
+                    "request_seconds": timing.request_seconds,
+                    "request_started": timing.request_started,
+                    "retry_count": len(attempts),
+                    "status": status,
+                })
+                _LOGGER.info(
+                    policy("research", "engine.copy.scope_timing", str),
+                    activity.id, timing.queue_seconds, timing.request_seconds,
+                    len(attempts) - 1, status,
+                )
+        else:
+            output = await self._llm.complete(
+                messages, module="activity", output_type=f"exploration_{stage}",
+                correlation_id=_correlation_id(activity), json_mode=True,
+            )
         checkpoint.setdefault("model_calls", []).append(
             {
                 "stage": stage,
@@ -1508,7 +1566,10 @@ def _validate_decision(decision: dict[str, Any], data: dict[str, Any]) -> None:
         "prune": "index",
     }
     field = fields[action]
-    unexpected = set(decision) - {"action", "reason", field}
+    allowed = {"action", "reason", field}
+    if action == "ask_user" and isinstance(decision.get("source"), str):
+        allowed.add("source")
+    unexpected = set(decision) - allowed
     if unexpected:
         raise _InvalidResearchOutput(
             policy("research", "engine.templates.validate_decision_text_2", str).format(

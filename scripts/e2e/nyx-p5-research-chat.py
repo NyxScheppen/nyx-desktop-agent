@@ -1,8 +1,10 @@
-"""Exercise autonomous research questions and scope retry through the running app."""
+"""Exercise research questions, scope retry, and concurrent chat."""
 
 import asyncio
 import json
 import time
+from collections.abc import Awaitable, Callable
+from contextvars import ContextVar
 from typing import Any, cast
 from unittest.mock import patch
 from uuid import uuid4
@@ -12,35 +14,75 @@ from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage
 
 from nyx.activity.store import ActivityStore
+from nyx.app_context import _App
 from nyx.config import Config
 from nyx.enums import ActivityStatus, ActivityType, EventType
+from nyx.events.event import internal_event
 from nyx.llm.client import LlmCallTiming, LlmClient
 from nyx.main import build_app, build_app_context
 from nyx.policy import policy
 from nyx.transports.outbox import TransportOutbox
 from nyx.types import Activity, LlmMessage, LLMOutput
 
+REFLECTION_DURING_RESEARCH = "reflection-during-research"
+
 
 class Model:
+    def __init__(self) -> None:
+        self.call: ContextVar[tuple[str, str]] = ContextVar("test_model_call")
+        self.retried = False
+        self.research_started = asyncio.Event()
+        self.release_research = asyncio.Event()
+        self.chat_started = asyncio.Event()
+        self.release_chat = asyncio.Event()
+        self.reflection_queued = asyncio.Event()
+        self.reflection_started = asyncio.Event()
+        self.replies: list[str] = []
+
     async def ainvoke(self, messages: list[Any], **_kwargs: Any) -> AIMessage:
+        output_type, correlation = self.call.get()
+        if output_type == "exploration_scope":
+            data = await self.scope_decision(messages)
+        elif output_type == "reflection":
+            if correlation == REFLECTION_DURING_RESEARCH:
+                self.reflection_started.set()
+            data = {"summary": "完成反思。", "patches": []}
+        elif output_type == "reply":
+            if self.research_started.is_set():
+                self.replies.append(correlation)
+                self.chat_started.set()
+                await self.release_chat.wait()
+            data = {"speak": "我收到了。", "think": "", "needs_continuation": False}
+        else:
+            data = {
+                "exploration_decide": {"action": "finish", "reason": "已收到出处"},
+                "reply_disposition": {"decision": "reply"},
+                "reason": {"summary": "直接回答。", "next_action": "answer"},
+                "fact_extraction": {"facts": []},
+            }.get(output_type, {})
+        return AIMessage(content=json.dumps(data, ensure_ascii=False))
+
+    async def scope_decision(self, messages: list[Any]) -> dict[str, str]:
         question = json.loads(messages[-1].content)["question"]
+        if question == "并发研究测试":
+            self.research_started.set()
+            await self.release_research.wait()
         if "超时" in question and not self.retried:
             self.retried = True
             await asyncio.Event().wait()
-        return AIMessage(content=json.dumps({
+        return {
             "decision": "ask_user", "reason": "缺少正文",
             "question": (
                 "能告诉我第二段的出处吗？" if "第二段" in question
                 else "可以给我《验收小说》的出处吗？"
             ),
-        }, ensure_ascii=False))
-
-    retried = False
+        }
 
 
 class TestLlm(LlmClient):
-    def __init__(self) -> None:
-        model = cast(BaseChatModel, Model())
+    def __init__(self, fixture: Model) -> None:
+        self.fixture = fixture
+        model = cast(BaseChatModel, fixture)
         super().__init__(model, "test-model", single_attempt_factory=lambda: model)
 
     async def complete(
@@ -48,28 +90,69 @@ class TestLlm(LlmClient):
         correlation_id: str, json_mode: bool = False,
         tools: list[dict[str, Any]] | None = None,
         single_attempt_timing: LlmCallTiming | None = None,
+        background: bool = False,
     ) -> LLMOutput:
-        if output_type == "exploration_scope":
+        if correlation_id == REFLECTION_DURING_RESEARCH:
+            self.fixture.reflection_queued.set()
+        call = self.fixture.call.set((output_type, correlation_id))
+        try:
             return await super().complete(
                 messages, module=module, output_type=output_type,
                 correlation_id=correlation_id, json_mode=json_mode, tools=tools,
                 single_attempt_timing=single_attempt_timing,
+                background=background,
             )
-        data = {
-            "exploration_decide": {"action": "finish", "reason": "已收到出处"},
-            "reply": {"speak": "我收到了。", "think": "", "needs_continuation": False},
-        }.get(output_type, {})
-        return LLMOutput(
-            module=module, type=output_type,
-            content=json.dumps(data, ensure_ascii=False),
-            model="test-model", correlation_id=correlation_id, call_id=str(uuid4()),
-            prompt_messages=messages,
+        finally:
+            self.fixture.call.reset(call)
+
+
+async def chat_during_research(
+    app: _App, client: httpx.AsyncClient, start: Callable[[str], Awaitable[str]],
+    model: Model,
+) -> None:
+    async def wait_for_reply(identity: str) -> None:
+        while not await app.bus.list_events(
+            correlation_id=identity, event_type=EventType.SPEAK,
+        ):
+            await asyncio.sleep(0.01)
+
+    async with asyncio.timeout(15), asyncio.TaskGroup() as tasks:
+        task = tasks.create_task(start("并发研究测试"))
+        await model.research_started.wait()
+        reflection = internal_event(
+            EventType.REFLECTION, {}, REFLECTION_DURING_RESEARCH
         )
+        await app.bus.publish(reflection)
+        await model.reflection_queued.wait()
+        first = await client.post(
+            "/api/chat", json={"message": "并发聊天问题一", "discussion": False},
+        )
+        first.raise_for_status()
+        first_id = first.json()["event_id"]
+        await model.chat_started.wait()
+        second = await client.post("/api/chat", json={"message": "并发聊天问题二"})
+        second.raise_for_status()
+        second_id = second.json()["event_id"]
+        assert model.replies == [first_id]
+        assert not model.reflection_started.is_set()
+        model.release_chat.set()
+        await wait_for_reply(first_id)
+        current = await app.activity.get_current()
+        assert current is not None and current.type is ActivityType.FREE_EXPLORATION
+        assert not task.done() and not model.reflection_started.is_set()
+        model.release_research.set()
+        await model.reflection_started.wait()
+        await wait_for_reply(second_id)
+        assert model.replies == [first_id, second_id]
+        while not await app.bus.has_effect(reflection.id, "inner_life.reflection"):
+            await asyncio.sleep(0.01)
+    print("PASS chat replies while research waits; reflection queues behind research")
 
 
 async def main() -> None:
+    model = Model()
     with (
-        patch("nyx.app_context.LlmClient.from_config", return_value=TestLlm()),
+        patch("nyx.app_context.LlmClient.from_config", return_value=TestLlm(model)),
         patch("nyx.app_context.build_embed", return_value=None),
     ):
         app = await build_app_context(Config())
@@ -172,6 +255,11 @@ async def main() -> None:
         assert all(a["request_started"] for a in attempts)
         assert attempts[0]["request_seconds"] >= 0.1
         print("PASS timeout saves timing and retries from the existing checkpoint")
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=build_app(app)),
+            base_url="http://127.0.0.1:8000",
+        ) as client:
+            await chat_during_research(app, client, start, model)
     finally:
         await app.activity.quiesce()
         bus.cancel()

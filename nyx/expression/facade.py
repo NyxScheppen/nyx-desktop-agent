@@ -410,6 +410,7 @@ class ExpressionFacade:
                 output_type="reply_disposition",
                 correlation_id=event.id,
                 json_mode=True,
+                background=reconsider,
             )
             await self._evaluator.evaluate(output)
             data: object = json.loads(output.content)

@@ -73,6 +73,26 @@ uv run --no-sync python scripts/smoke_release.py
 - 本机 HTTPS 使用根 `Caddyfile`。后端与 Caddy 进程需设置一致的认证环境和 `NYX_PUBLIC_ORIGIN=https://localhost:8443`，先构建 `frontend/dist`，再启动 `caddy run --config Caddyfile`。
 - 本机 Caddy 使用内部 CA；需要系统信任时由用户主动执行 `caddy trust`。公开域名应使用公开证书，并去掉本机配置中的 `tls internal`；生产使用 [Railway 操作](deployment.md)。
 
+## 播放回复与朗读
+
+点聊天气泡旁的播放按钮即可听回复。EPUB 阅读器中的「朗读」会从当前段落开始，
+连续播放并保存阅读位置。网页使用浏览器提供的本地普通话音色，Windows 桌面使用
+已安装的普通话语音包，Android App 使用系统的文字转语音引擎。各设备的音色
+取决于所安装的语音。Android 继续播放时，可能会重念正在读的短句。
+
+### 单独试听定制音色
+
+在本机 `.env` 填入中国内地（北京）百炼工作空间的 `DASHSCOPE_API_KEY` 和
+`NYX_SPEECH_WORKSPACE_ID`。每次运行会创建一个音色方案，试听文件写到指定的新目录。
+
+```powershell
+uv run --no-sync python -m scripts.preview_nyx_voice "$env:TEMP\nyx-voice-1"
+```
+
+可用 `--description` 传入自己的音色描述，每次换一个输出目录。试听 `chat.wav`
+和 `reading.mp3`，选中的音色 ID 保存在 `voice_id.txt`。试听工具会把试听样本文本
+发送给百炼，费用按百炼的语音模型定价计算。
+
 ## 尼克斯角色卡与旧存档
 
 内置角色卡位于 `nyx/cards/nyx/`。设置展示她的初始资料，成长记录在内在状态中查看。

@@ -34,6 +34,9 @@ DEFAULT_REFLECT_MIN_INTERVAL = policy(
 DEFAULT_REFLECT_MIN_NEW_MEMORIES = policy(
     "runtime", "runtime.DEFAULT_REFLECT_MIN_NEW_MEMORIES", int
 )
+_ACTIVITIES_CONTINUING_DURING_CHAT = policy(
+    "runtime", "runtime.activities_continuing_during_chat", frozenset[ActivityType]
+)
 
 
 def root_event(
@@ -82,7 +85,7 @@ async def _handle_user_message(app: Any, event: Event) -> None:
         if (
             current is not None
             and current.status is ActivityStatus.RUNNING
-            and current.type is not ActivityType.BROWSER_SURVEY
+            and current.type not in _ACTIVITIES_CONTINUING_DURING_CHAT
         )
         else None
     )

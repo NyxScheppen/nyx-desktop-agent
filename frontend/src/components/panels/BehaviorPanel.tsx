@@ -1,5 +1,6 @@
 import { formatPolicyText } from "../../lib/policy";
 import behaviorPolicy from "../../../../nyx/settings/behavior.json";
+import frontendPolicy from "../../../../nyx/settings/frontend.json";
 import { useEffect, useState } from "react";
 import { cancelResearch, resumeResearch } from "../../api/client";
 import { useBehaviorStore, type ResearchRun } from "../../stores/behaviorStore";
@@ -68,27 +69,39 @@ export function ResearchTrace({ run, showQuestion = true }: {
 }
 
 export default function BehaviorPanel() {
-  const { runs, reflections, versions, error, refresh } = useBehaviorStore();
-  useEffect(() => { void refresh(); }, [refresh]);
-  const attempts = new Map<string, ResearchRun[]>();
-  for (const run of runs) {
-    const key = run.origin === "desire" ? run.correlation_id || run.id : run.id;
-    const group = attempts.get(key);
-    if (group) group.push(run);
-    else attempts.set(key, [run]);
-  }
+  const {
+    reflections, versions, error, refresh,
+    researchPage, researchPageLoading, researchPageError, showResearchPage,
+  } = useBehaviorStore();
+  useEffect(() => {
+    void showResearchPage(1);
+    void refresh();
+    return () => { void showResearchPage(null); };
+  }, [refresh, showResearchPage]);
+  const copy = behaviorPolicy.copy.BehaviorPanel;
+  const paginationCopy = frontendPolicy.copy.FlowPages;
   return <Panel title={behaviorPolicy.copy.BehaviorPanel.title}>
     <button onClick={() => void refresh()}>{behaviorPolicy.copy.BehaviorPanel.button_2}</button>
     {error && <p role="alert">{error}</p>}
-    <h3>{behaviorPolicy.copy.BehaviorPanel.h3}</h3>
-    {runs.length ? Array.from(attempts, ([key, group]) => <details key={key} className="panel-item">
+    <h3>{copy.h3}</h3>
+    {researchPageError && <p role="alert">{researchPageError}</p>}
+    {!researchPage && researchPageLoading && <p role="status">{copy.research_paths_loading}</p>}
+    {researchPage?.paths.map(({ id, attempts: group }) => <details key={id} className="panel-item">
       <summary>{group[0].question} · {researchStatus(group[0])}
         {group.length > 1 && <> · {formatPolicyText(
           behaviorPolicy.templates.BehaviorPanel.research_attempt_count, { p0: group.length },
         )}</>}
       </summary>
       {group.map((run) => <ResearchTrace key={run.id} run={run} showQuestion={false} />)}
-    </details>) : <p>{behaviorPolicy.copy.BehaviorPanel.p_2}</p>}
+    </details>)}
+    {researchPage?.paths.length === 0 && <p>{copy.p_2}</p>}
+    {researchPage && researchPage.total_pages > 1 && <nav className="ledger-pagination" aria-label={paginationCopy.aria_label}>
+      <button type="button" disabled={researchPageLoading || researchPage.page === 1}
+        onClick={() => void showResearchPage(researchPage.page - 1)}>{paginationCopy.button}</button>
+      <span aria-live="polite">{researchPage.page} / {researchPage.total_pages}</span>
+      <button type="button" disabled={researchPageLoading || researchPage.page === researchPage.total_pages}
+        onClick={() => void showResearchPage(researchPage.page + 1)}>{paginationCopy.button_2}</button>
+    </nav>}
     <h3>{behaviorPolicy.copy.BehaviorPanel.h3_2}</h3>
     {reflections.map((record) => <details key={record.id} className="panel-item">
       <summary>{record.target_skill === "discussion" ? behaviorPolicy.copy.BehaviorPanel.text_5 : behaviorPolicy.copy.BehaviorPanel.text_6}

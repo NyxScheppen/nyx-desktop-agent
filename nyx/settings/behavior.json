@@ -105,6 +105,7 @@
       "button_2": "刷新记录",
       "h3": "研究路径",
       "p_2": "尚无研究记录",
+      "research_paths_loading": "正在加载研究路径…",
       "h3_2": "行为反思与经验",
       "text_5": "探索／讨论研究",
       "text_6": "普通对话",
@@ -178,7 +179,8 @@
   ],
   "store": {
     "defaults": {
-      "list_records_limit": 50
+      "list_records_limit": 50,
+      "research_paths_page_size": 10
     },
     "parameters": {
       "list_records_max": 200

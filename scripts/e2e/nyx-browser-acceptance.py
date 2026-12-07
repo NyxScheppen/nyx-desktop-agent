@@ -16,8 +16,9 @@ from pathlib import Path
 from unittest.mock import patch
 
 import httpx
+from ebooklib import epub
 from PIL import Image
-from playwright.async_api import Locator, Page, async_playwright
+from playwright.async_api import Locator, Page, async_playwright, expect
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
@@ -37,7 +38,7 @@ from nyx.eval.acceptance import (  # noqa: E402
     AcceptanceReport,
     write_report,
 )
-from nyx.events.event import internal_text_event  # noqa: E402
+from nyx.events.event import internal_event, internal_text_event  # noqa: E402
 from nyx.policy import policy  # noqa: E402
 from nyx.timezone import USER_TIMEZONE  # noqa: E402
 from nyx.types import Activity, EvalRecord, InteractionAttempt, LlmMessage  # noqa: E402
@@ -315,6 +316,81 @@ async def open_mobile_view(page: Page, name: str) -> None:
     await page.get_by_role("button", name="打开侧栏").click()
     drawer = page.get_by_role("dialog")
     await drawer.get_by_role("button", name=name, exact=True).click()
+
+
+async def research_pagination(desktop: Page, mobile: Page, app, client) -> None:
+    page_size = policy("behavior", "store.defaults.research_paths_page_size", int)
+    count = policy("api", "routes.parameters.api_research_runs_query_default", int) + 1
+    total_pages = (count + page_size - 1) // page_size
+    store = app.research.store
+    now = time.time()
+    oldest = {
+        "id": "pagination-run-0",
+        "correlation_id": "pagination-path-0",
+        "origin": "desire",
+        "status": "completed",
+        "created_at": now - 1,
+        "question": "第一个主题的早期尝试",
+        "activity": {"progress": {"exploration": {"actions": [{"query": "早期证据"}]}}},
+    }
+    await store.save("research_run", oldest)
+    for index in range(count):
+        await store.save("research_run", {
+            **oldest,
+            "id": f"pagination-latest-{index}",
+            "correlation_id": f"pagination-path-{index}",
+            "created_at": now + index,
+            "question": f"研究验收主题 {index}",
+        })
+    recent = await client.get("/api/research/runs")
+    assert oldest["id"] not in {run["id"] for run in recent.json()}
+    last = await client.get("/api/research/paths", params={"page": total_pages + 1})
+    assert last.status_code == 200, last.text
+    body = last.json()
+    assert body["page"] == body["total_pages"] == total_pages, body
+    assert [run["id"] for run in body["paths"][-1]["attempts"]] == [
+        "pagination-latest-0", oldest["id"],
+    ], body
+    detail = await client.get(f"/api/research/runs/{oldest['id']}")
+    assert detail.json() == oldest
+
+    await desktop.get_by_role("button", name="研究与行为反思", exact=True).click()
+    await open_mobile_view(mobile, "研究与行为反思")
+    for page in (desktop, mobile):
+        pager = page.get_by_role("navigation", name="页面翻页")
+        previous = pager.get_by_role("button", name="上一页")
+        next_page = pager.get_by_role("button", name="下一页")
+        await pager.get_by_text(f"1 / {total_pages}", exact=True).wait_for()
+        assert await previous.is_disabled()
+        assert await page.locator(".panel-body > details").filter(
+            has_text="研究验收主题",
+        ).count() == page_size
+        for number in range(2, total_pages + 1):
+            await next_page.click()
+            await pager.get_by_text(f"{number} / {total_pages}", exact=True).wait_for()
+        assert await next_page.is_disabled()
+        topic = page.locator(".panel-body > details").filter(has_text="研究验收主题 0")
+        await topic.locator(":scope > summary").click()
+        assert await topic.locator(":scope > details").count() == 2
+        await topic.locator(":scope > details > summary").last.click()
+        await topic.get_by_text("选题、查询、追问与执行原文", exact=True).last.click()
+        await topic.get_by_text("早期证据", exact=False).last.wait_for()
+
+    await store.save("research_run", {**oldest, "status": "failed"})
+    await app.bus.publish(internal_event(
+        EventType.RESEARCH_PROGRESS, {"run_id": oldest["id"]}, oldest["correlation_id"],
+    ))
+    for page in (desktop, mobile):
+        pager = page.get_by_role("navigation", name="页面翻页")
+        topic = page.locator(".panel-body > details").filter(has_text="研究验收主题 0")
+        await expect(topic.locator(":scope > details > summary").last).to_contain_text(
+            "失败",
+        )
+        await pager.get_by_text(f"{total_pages} / {total_pages}", exact=True).wait_for()
+        await pager.get_by_role("button", name="上一页").click()
+        previous_page = f"{total_pages - 1} / {total_pages}"
+        await pager.get_by_text(previous_page, exact=True).wait_for()
+    print("PASS: desktop and mobile research pagination, old attempts and live refresh")
 
 
 async def singleton_settings(desktop: Page, mobile: Page) -> None:
@@ -754,6 +830,173 @@ async def chat_photos(desktop: Page, mobile: Page, branch: str) -> None:
     print("PASS: mobile photo upload, main history replay and desktop/mobile galleries")
 
 
+async def speech_playback(browser, url, client, directory) -> None:
+    fixture = epub.EpubBook()
+    fixture.set_identifier("nyx-speech-acceptance")
+    fixture.set_title("朗读验收用书")
+    fixture.set_language("zh-CN")
+    chapters = []
+    for offset, name in enumerate(("松林", "渡口")):
+        chapter = epub.EpubHtml(
+            title=name, file_name=f"chapter-{offset}.xhtml", lang="zh-CN",
+        )
+        chapter.content = f"<h1>{name}</h1><p>{name}的雨声渐渐停了。</p>"
+        chapters.append(chapter)
+        fixture.add_item(chapter)
+    fixture.toc = tuple(chapters)
+    fixture.add_item(epub.EpubNcx())
+    fixture.add_item(epub.EpubNav())
+    fixture.spine = chapters
+    path = Path(directory) / "speech.epub"
+    epub.write_epub(str(path), fixture)
+    imported = await client.post(
+        "/api/books", files={"file": (path.name, path.read_bytes(), "application/epub+zip")},
+    )
+    assert imported.status_code == 201, imported.text
+    book = imported.json()
+    book_id = book["id"]
+    response = await client.get(
+        f"/api/books/{book_id}/paragraphs", params={"from": 1, "to": book["total_paragraphs"]},
+    )
+    paragraphs = response.json()
+    chapter_starts = [p["index"] for p in paragraphs if p["is_chapter_start"]]
+    assert len(chapter_starts) == 2, paragraphs
+    labels = policy("speech", "copy", dict[str, str])
+
+    for mobile in (False, True):
+        previous = (await client.get(f"/api/progress/{book_id}")).json()
+        reset = await client.put(f"/api/progress/{book_id}", json={
+            "user_position": 1, "nyx_position": previous["nyx_position"],
+            "reading_speed": previous["reading_speed"], "expected_revision": previous["revision"],
+        })
+        assert reset.status_code == 200, reset.text
+        page = await browser.new_page(viewport={"width": 390 if mobile else 1360, "height": 860})
+        try:
+            await check_system_speech(
+                page, url, mobile, client, book, paragraphs, chapter_starts[1], labels,
+            )
+        finally:
+            await page.close()
+    print("PASS: system speech engines, retry, pause, resume, EPUB chapters and cancellation")
+
+
+async def check_system_speech(
+    page, url, mobile, client, book, paragraphs, chapter_two, labels,
+) -> None:
+    # Drive platform callbacks explicitly while exercising the real UI and progress API.
+    await page.add_init_script(script="""
+        const speech = window.testSpeech = { call: null, fail: true };
+        function start(text, callback) {
+            const call = { text, paused: false, finish: () => callback("done") };
+            speech.call = call;
+            if (speech.fail) {
+                speech.fail = false;
+                speech.call = null;
+                callback("error");
+            } else {
+                callback("started");
+            }
+            return call;
+        }
+        if (location.pathname === "/mobile") {
+            const emit = (id, status) =>
+                dispatchEvent(new CustomEvent("nyx:speech-event", {
+                    detail: { id, status },
+                }));
+            window.ReactNativeWebView = { postMessage(json) {
+                const { type, id, text } = JSON.parse(json);
+                if (type === "ready") {
+                    dispatchEvent(new CustomEvent("nyx:speech-capability"));
+                }
+                if (type === "speech-start") {
+                    queueMicrotask(() => {
+                        const call = start(text, (status) => emit(id, status));
+                        call.id = id;
+                    });
+                }
+                if (type === "speech-stop" && speech.call?.id === id) {
+                    speech.call = null;
+                }
+            } };
+        } else {
+            window.SpeechSynthesisUtterance = class {
+                constructor(text) { this.text = text; }
+            };
+            const synth = new EventTarget();
+            Object.assign(synth, {
+                getVoices: () => [{ lang: "zh-CN", localService: true }],
+                speak: (item) => start(item.text, (status) => {
+                    if (status === "done") item.onend?.();
+                    else if (status === "error") item.onerror?.();
+                    else item.onstart?.();
+                }),
+                pause: () => { if (speech.call) speech.call.paused = true; },
+                resume: () => { if (speech.call) speech.call.paused = false; },
+                cancel: () => { speech.call = null; },
+            });
+            Object.defineProperty(window, "speechSynthesis", { value: synth });
+        }
+    """)
+    synthesis_urls = []
+    progress_writes = []
+
+    def observe_request(request):
+        if request.url.endswith("/speech"):
+            synthesis_urls.append(request.url)
+        if request.method == "PUT" and request.url.endswith(f"/progress/{book['id']}"):
+            progress_writes.append(request.post_data_json)
+
+    page.on("request", observe_request)
+    await page.goto(url + ("/mobile" if mobile else "/"))
+    if mobile:
+        await open_mobile_view(page, policy("frontend", "copy.Mobile.chat", str))
+    button = page.get_by_role("button", name=labels["play_reply"], exact=True).first
+    await button.click()
+    await page.get_by_text(labels["system_unavailable"], exact=True).wait_for()
+    await page.get_by_role("button", name=labels["retry"], exact=True).click()
+    pause = page.get_by_role("button", name=labels["pause"], exact=True)
+    await pause.click()
+    assert await page.evaluate("testSpeech.call === null || testSpeech.call.paused")
+    await page.get_by_role("button", name=labels["resume"], exact=True).click()
+    await pause.wait_for()
+    await page.evaluate("testSpeech.call.finish()")
+    await pause.wait_for(state="detached")
+    await button.click()
+    await pause.wait_for()
+    await page.evaluate("testSpeech.call.finish()")
+    await pause.wait_for(state="detached")
+
+    if mobile:
+        await open_mobile_view(page, "书架")
+    else:
+        await page.get_by_role("button", name="开始阅读", exact=True).click()
+    await page.locator(".bookshelf__item").filter(has_text=book["title"]).click()
+    await page.get_by_role("button", name=labels["start_reading"], exact=True).click()
+    active = page.locator(".reader-text__para[aria-current=true]")
+    for paragraph in paragraphs[:chapter_two]:
+        await active.filter(has_text=paragraph["text"].strip()).wait_for()
+        await pause.wait_for()
+        assert await page.evaluate("testSpeech.call.text") == paragraph["text"].strip()
+        if paragraph["index"] < chapter_two:
+            await page.evaluate("testSpeech.call.finish()")
+
+    async def at_chapter_two():
+        progress = await client.get(f"/api/progress/{book['id']}")
+        return progress.json()["user_position"] == chapter_two
+
+    await SUPPORT["until"](at_chapter_two)
+    await page.evaluate("() => { window.staleFinish = testSpeech.call.finish; }")
+    await page.get_by_role("button", name="返回书架", exact=True).click()
+    await active.wait_for(state="detached")
+    assert await page.evaluate("testSpeech.call === null")
+    await page.evaluate("staleFinish()")
+    final_progress = await client.get(f"/api/progress/{book['id']}")
+    assert final_progress.json()["user_position"] == chapter_two, (
+        mobile, final_progress.json(), progress_writes,
+    )
+    assert not synthesis_urls, synthesis_urls
+
+
 async def main() -> None:
     frontend = ROOT / "frontend"
     vite = frontend / "node_modules" / "vite" / "bin" / "vite.js"
@@ -845,6 +1088,8 @@ async def main() -> None:
                         await singleton_settings(desktop, mobile)
                         await creative_works(desktop, app, client, model)
                         await chat_photos(desktop, mobile, desktop_branch)
+                        await research_pagination(desktop, mobile, app, client)
+                        await speech_playback(browser, url, client, directory)
                         await late_question_reply(desktop, mobile, app)
                     finally:
                         await browser.close()

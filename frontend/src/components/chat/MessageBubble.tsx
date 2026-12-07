@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from "react";
 import ChatPhotoImage, { PhotoDialog } from "./ChatPhotoImage";
 import { useTypewriter } from "../../hooks/useTypewriter";
 import { canReplyToQuestion, useChatStore, type ChatMessage } from "../../stores/chatStore";
+import ReplySpeech, { canSpeakReply } from "./ReplySpeech";
 
 type MessageBubbleProps = {
   onOpenBook?: (id: string) => void;
@@ -106,6 +107,8 @@ export default function MessageBubble({ message, ready, onTyped, onOpenBook, rea
         {text}
         {showCursor && <span className="cursor-blink" />}
       </span>
+      {!readOnly && canSpeakReply(message) && ready && (!typewrite || done) &&
+        <ReplySpeech message={message} />}
       {message.annotation && (
         <div className="message-bubble__annotation">
           <blockquote>{message.annotation.quote}</blockquote>

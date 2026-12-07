@@ -30,6 +30,7 @@ from starlette.types import Receive, Scope, Send
 from nyx.activity.facade import WebTasksDisabledError
 from nyx.activity.observe import classify_presence
 from nyx.app_context import _App, _Host
+from nyx.behavior.store import ResearchPathsPage
 from nyx.character_cards import BUILTIN_CARD
 from nyx.enums import (
     ActivityType,
@@ -69,6 +70,7 @@ from nyx.reading.facade import (
 )
 from nyx.reading.store import ProgressConflictError
 from nyx.sandbox import SandboxRestarted, SandboxUnavailable
+from nyx.speech import SpeechClient, SpeechNotConfigured, SpeechUnavailable
 from nyx.tools.web_fetch import build_web_fetch_tool
 from nyx.types import (
     Activity,
@@ -356,6 +358,10 @@ def _require_desktop(request: Request) -> None:
         raise HTTPException(409, policy("api", "routes.copy.require_desktop_text", str))
 
 
+class _SpeechPayload(BaseModel):
+    text: str = Field(max_length=policy("speech", "max_segment_characters", int))
+
+
 class _ProgressPayload(BaseModel):
     user_position: int = Field(..., ge=1)
     nyx_position: int = Field(..., ge=1)
@@ -500,6 +506,43 @@ def build_app(
 ) -> FastAPI:
     """Build the FastAPI application around an assembled app context."""
     fast = FastAPI(title="Nyx Agent")
+    speech = SpeechClient()
+
+    @fast.post("/api/speech")
+    async def api_speech(payload: _SpeechPayload, request: Request) -> Response:
+        text = payload.text.strip()
+        if not text:
+            raise HTTPException(422, policy("speech", "copy.invalid_text", str))
+
+        async def wait_for_disconnect() -> None:
+            while (await request.receive())["type"] != "http.disconnect":
+                pass
+
+        synthesis = asyncio.create_task(speech.synthesize(text))
+        disconnected = asyncio.create_task(wait_for_disconnect())
+        try:
+            done, _ = await asyncio.wait(
+                (synthesis, disconnected), return_when=asyncio.FIRST_COMPLETED
+            )
+            if disconnected in done:
+                return Response(status_code=204)
+            return Response(
+                synthesis.result(),
+                media_type="audio/mpeg",
+                headers={"Cache-Control": "no-store"},
+            )
+        except SpeechNotConfigured as error:
+            raise HTTPException(
+                503, policy("speech", "copy.not_configured", str)
+            ) from error
+        except SpeechUnavailable as error:
+            raise HTTPException(
+                502, policy("speech", "copy.unavailable", str)
+            ) from error
+        finally:
+            synthesis.cancel()
+            disconnected.cancel()
+            await asyncio.gather(synthesis, disconnected, return_exceptions=True)
 
     def conversation_branches() -> Branches:
         if app.database is None:
@@ -1296,6 +1339,14 @@ def build_app(
         return await app.research.store.list_records(
             "research_run", limit, correlation_id
         )
+
+    @fast.get("/api/research/paths", response_model=None)
+    async def api_research_paths(
+        page: int = Query(1, ge=1),
+    ) -> ResearchPathsPage:
+        if app.research is None:
+            return {"page": 1, "total_pages": 1, "paths": []}
+        return await app.research.store.list_research_paths(page)
 
     @fast.get("/api/research/runs/{run_id}")
     async def api_research_run(run_id: str) -> dict[str, Any]:

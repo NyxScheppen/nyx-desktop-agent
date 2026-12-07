@@ -59,6 +59,9 @@ def _to_lc(m: LlmMessage) -> BaseMessage:
 
 # 内置 provider → OpenAI 兼容 base_url；不在表内者配 llm.base_url 覆盖
 _PROVIDER_BASE_URLS = policy("llm", "client._PROVIDER_BASE_URLS", dict[str, str])
+_CHAT_OUTPUT_TYPES = policy(
+    "llm", "client.chat_output_types", dict[str, frozenset[str]]
+)
 
 
 def resolve_base_url(provider: str, base_url: str | None) -> str | None:
@@ -102,7 +105,8 @@ class LlmClient:
         self._single_attempt_factory = single_attempt_factory
         self._single_attempt_model: BaseChatModel | None = None
         self._model_lock = threading.Lock()
-        self._call_lock = asyncio.Lock()
+        self._chat_lock = asyncio.Lock()
+        self._background_lock = asyncio.Lock()
         self.can_initiate: Callable[[], bool] = lambda: True
         # 显式传，不依赖 LangChain 的 model_name 属性（fake 未必有）
 
@@ -152,11 +156,18 @@ class LlmClient:
             return self._model
 
     def fork(self) -> "LlmClient":
-        """Share the lazy SDK model, while keeping a role-local FIFO call lock."""
+        """Share the lazy SDK model and give this role its own two call slots."""
         return LlmClient(
             self._model, self._model_name, self._get_model,
             self._single_attempt_factory,
         )
+
+    def _get_single_attempt_model(self) -> BaseChatModel:
+        with self._model_lock:
+            if self._single_attempt_model is None:
+                assert self._single_attempt_factory is not None
+                self._single_attempt_model = self._single_attempt_factory()
+            return self._single_attempt_model
 
     async def _invoke(
         self,
@@ -164,6 +175,7 @@ class LlmClient:
         kwargs: dict[str, Any],
         output_type: str,
         timing: LlmCallTiming | None,
+        call_lock: asyncio.Lock,
     ) -> AIMessage:
         proactive = output_type in {
             "initiate_chat", "initiate_chat_match", "reading_followup", "mutter_wander",
@@ -172,17 +184,15 @@ class LlmClient:
         }
         queued_at = time.monotonic()
         try:
-            async with self._call_lock:
+            async with call_lock:
                 if timing is not None:
                     timing.queue_seconds = time.monotonic() - queued_at
                 if proactive and not self.can_initiate():
                     raise InitiationSkipped()
                 if timing is not None and self._single_attempt_factory is not None:
-                    if self._single_attempt_model is None:
-                        self._single_attempt_model = await asyncio.to_thread(
-                            self._single_attempt_factory
-                        )
                     model = self._single_attempt_model
+                    if model is None:
+                        model = await asyncio.to_thread(self._get_single_attempt_model)
                 else:
                     model = self._model
                     if model is None:
@@ -217,7 +227,9 @@ class LlmClient:
         json_mode: bool = False,
         tools: list[dict[str, Any]] | None = None,
         single_attempt_timing: LlmCallTiming | None = None,
+        background: bool = False,
     ) -> LLMOutput:
+        """Use the configured call slot, with an override for deferred chat checks."""
         prompt_messages = [
             LlmMessage(role=message["role"], content=message["content"])
             for message in messages
@@ -227,8 +239,11 @@ class LlmClient:
             kwargs["response_format"] = {"type": "json_object"}
         if tools:
             kwargs["tools"] = tools  # OpenAI 兼容 function calling 工具定义
+        chat_types = _CHAT_OUTPUT_TYPES.get(module)
+        chat = not background and chat_types is not None and output_type in chat_types
         response = await self._invoke(
-            prompt_messages, kwargs, output_type, single_attempt_timing
+            prompt_messages, kwargs, output_type, single_attempt_timing,
+            self._chat_lock if chat else self._background_lock,
         )
         content = response.content
         if not isinstance(content, str):

@@ -1,0 +1,44 @@
+{
+  "dashscope": {
+    "api_key_env": "DASHSCOPE_API_KEY",
+    "workspace_env": "NYX_SPEECH_WORKSPACE_ID",
+    "voice_env": "NYX_SPEECH_VOICE_ID",
+    "host": "{workspace}.cn-beijing.maas.aliyuncs.com",
+    "design_path": "/api/v1/services/audio/tts/customization",
+    "synthesis_path": "/api-ws/v1/inference",
+    "design_model": "voice-enrollment",
+    "model": "qwen-audio-3.1-tts-flash",
+    "sample_rate": 24000,
+    "max_concurrent": 4,
+    "timeout_seconds": 35,
+    "max_audio_bytes": 4194304
+  },
+  "max_segment_characters": 480,
+  "sentence_endings": "。！？!?；;\n",
+  "system": {
+    "language": "zh-CN",
+    "start_timeout_ms": 10000
+  },
+  "preview": {
+    "prefix": "nyx",
+    "prompt_max_characters": 500,
+    "description": "年轻成年女声，普通话自然清楚。音色清亮偏暖，音高适中，句尾轻收。聊天像坐在身边说话，偶尔带一点俏皮。念故事时稍慢，停顿自然，对白有轻微的情绪起伏。",
+    "chat": "你回来啦。刚才我把那句话想了半天，结果你一进门，我就只想先问问你，今天过得怎么样？",
+    "reading": "夜里的窗玻璃有点凉。她把灯拧小，听见楼下有人收起最后一把伞。走廊里传来很轻的一声：慢一点，台阶上还有水。"
+  },
+  "copy": {
+    "play_reply": "播放回复",
+    "start_reading": "朗读",
+    "pause": "暂停",
+    "resume": "继续",
+    "stop": "停止",
+    "retry": "重试",
+    "loading": "正在准备朗读…",
+    "system_unavailable": "系统语音暂不可用。请检查设备是否安装了普通话语音包。",
+    "not_configured": "尼克斯的声音尚未配置。",
+    "unavailable": "语音合成暂不可用，请重试。",
+    "playback_error": "音频播放失败，请重试。",
+    "requires_play": "点继续播放。",
+    "invalid_text": "没有可朗读的正文。"
+  }
+}

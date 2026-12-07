@@ -5,6 +5,8 @@ use std::time::{Duration, Instant};
 
 use tauri::Manager;
 
+mod speech;
+
 #[derive(serde::Deserialize)]
 struct RuntimePolicy {
     #[cfg(not(debug_assertions))]
@@ -308,7 +310,7 @@ pub fn run() {
             let _ = app;
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![sample_presence])
+        .invoke_handler(tauri::generate_handler![sample_presence, speech::synthesize_system_speech])
         .build(tauri::generate_context!())
         .expect(&runtime_policy().desktop.copy.application_failed);
     app.run(|app, event| {

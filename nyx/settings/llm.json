@@ -5,6 +5,19 @@
       "openai": "https://api.openai.com/v1",
       "ollama": "http://localhost:11434/v1"
     },
+    "chat_output_types": {
+      "expression": [
+        "reply_disposition",
+        "late_initiative_reply",
+        "reason",
+        "plan",
+        "tool",
+        "reply",
+        "branch_reply"
+      ],
+      "desire": ["interaction_goal"],
+      "memory": ["branch_fact_extraction"]
+    },
     "copy": {
       "get_model_text": "LLM client 未配置 model factory"
     },

@@ -1,7 +1,7 @@
 import { create } from "zustand";
 import { captureScope, isScopeCurrent } from "../api/characterScope";
 import { coalescedRefresh } from "../api/coalescedRefresh";
-import { getBehaviorReflections, getResearchRuns, getSkillVersions } from "../api/client";
+import { getBehaviorReflections, getResearchPaths, getResearchRuns, getSkillVersions } from "../api/client";
 
 export type ResearchRun = {
   id: string; question: string; status: string; correlation_id: string;
@@ -12,6 +12,11 @@ export type ResearchRun = {
     node_trace?: Record<string, unknown>[];
     waiting_question?: string;
   } } };
+};
+export type ResearchPathsPage = {
+  page: number;
+  total_pages: number;
+  paths: { id: string; attempts: ResearchRun[] }[];
 };
 export type BehaviorReflection = {
   id: string; status: string; target_skill: string; used_skill_version: number;
@@ -29,13 +34,33 @@ export type SkillVersion = {
 type BehaviorState = {
   runs: ResearchRun[]; reflections: BehaviorReflection[];
   versions: Record<string, SkillVersion[]>; error: string | null;
+  requestedResearchPage: number | null;
+  researchPage: ResearchPathsPage | null;
+  researchPageLoading: boolean;
+  researchPageError: string | null;
+  showResearchPage: (page: number | null) => Promise<void>;
   refresh: () => Promise<void>;
 };
 
 let generation = 0;
-export const useBehaviorStore = create<BehaviorState>((set) => ({
-  runs: [], reflections: [], versions: {}, error: null,
-  refresh: coalescedRefresh(async () => {
+export const useBehaviorStore = create<BehaviorState>((set, get) => {
+  const refreshResearchPage = coalescedRefresh(async () => {
+    const scope = captureScope();
+    const page = get().requestedResearchPage;
+    if (page === null) return;
+    const isCurrent = () => isScopeCurrent(scope) && get().requestedResearchPage === page;
+    try {
+      const researchPage = await getResearchPaths(page);
+      if (isCurrent()) set({ researchPage, researchPageError: null, researchPageLoading: false });
+    } catch (error) {
+      if (isCurrent()) set({
+        researchPageError: error instanceof Error ? error.message : String(error),
+        researchPageLoading: false,
+      });
+    }
+  });
+
+  const refreshSnapshot = coalescedRefresh(async () => {
     const scope = captureScope();
     const current = ++generation;
     try {
@@ -49,5 +74,24 @@ export const useBehaviorStore = create<BehaviorState>((set) => ({
       if (!isScopeCurrent(scope) || current !== generation) return;
       set({ error: error instanceof Error ? error.message : String(error) });
     }
-  }),
-}));
+  });
+
+  return {
+    runs: [], reflections: [], versions: {}, error: null,
+    requestedResearchPage: null,
+    researchPage: null,
+    researchPageLoading: false,
+    researchPageError: null,
+    showResearchPage: async (page) => {
+      set({ requestedResearchPage: page, researchPageError: null, researchPageLoading: page !== null });
+      if (page === null) {
+        set({ researchPage: null });
+      } else {
+        await refreshResearchPage();
+      }
+    },
+    refresh: async () => {
+      await Promise.all([refreshSnapshot(), refreshResearchPage()]);
+    },
+  };
+});

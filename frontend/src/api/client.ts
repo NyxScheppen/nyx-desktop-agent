@@ -612,9 +612,10 @@ export async function getBookParagraphs(
   bookId: string,
   from: number,
   to: number,
+  signal?: AbortSignal,
 ): Promise<Paragraph[]> {
   return request<Paragraph[]>(
-    `${BASE_URL}/api/books/${bookId}/paragraphs?from=${from}&to=${to}`,
+    `${BASE_URL}/api/books/${bookId}/paragraphs?from=${from}&to=${to}`, { signal },
   );
 }
 
@@ -804,6 +805,10 @@ export function getConversationMemories(query = "", offset = 0): Promise<Convers
 
 export async function getResearchRuns(): Promise<import("../stores/behaviorStore").ResearchRun[]> {
   return request(`${BASE_URL}/api/research/runs`);
+}
+
+export async function getResearchPaths(page: number): Promise<import("../stores/behaviorStore").ResearchPathsPage> {
+  return request(`${BASE_URL}/api/research/paths?page=${page}`);
 }
 export async function getBehaviorReflections(): Promise<import("../stores/behaviorStore").BehaviorReflection[]> {
   return request(`${BASE_URL}/api/behavior/reflections`);

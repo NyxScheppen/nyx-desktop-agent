@@ -17,6 +17,7 @@
 | `runtime.json` | 服务地址、宿主循环、启动关闭、时区与桌面进程 |
 | `storage.json` | 数据库路径、锁、操作超时与熔断 |
 | `llm.json`、`vision.json` | 模型客户端、provider 地址与视觉默认值 |
+| `speech.json` | 音色设计、语音合成、分段和播放文案 |
 | `onebot.json` | OneBot 接入、出向队列与重连 |
 | `tools.json` | 搜索、抓取、文件与工具回执预算 |
 | `character.json` | 内置角色卡、初始化与展示 |

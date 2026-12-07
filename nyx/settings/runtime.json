@@ -40,6 +40,7 @@
     "hosted_character_failed": "托管服务的尼克斯运行时已停止"
   },
   "runtime": {
+    "activities_continuing_during_chat": ["browser_survey", "free_exploration"],
     "DEFAULT_REFLECT_MIN_INTERVAL": {
       "$ref": "runtime:main._REFLECT_MIN_INTERVAL"
     },

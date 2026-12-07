@@ -4,13 +4,24 @@ import json
 import time
 from contextlib import nullcontext
 from dataclasses import asdict
-from typing import Any, Literal, cast
+from typing import Any, Literal, TypedDict, cast
 
 from nyx.db import Database
-from nyx.policy import policy
+from nyx.policy import PolicyError, policy
 from nyx.types import Skill
 
 RecordTable = Literal["research_run", "behavior_reflection"]
+
+
+class ResearchPath(TypedDict):
+    id: str
+    attempts: list[dict[str, Any]]
+
+
+class ResearchPathsPage(TypedDict):
+    page: int
+    total_pages: int
+    paths: list[ResearchPath]
 
 
 class BehaviorStore:
@@ -87,6 +98,51 @@ class BehaviorStore:
             rows = await cursor.fetchall()
         records = [cast(dict[str, Any], json.loads(row["data"])) for row in rows]
         return [record for record in records if record.get("target_skill") != "reading"]
+
+    async def list_research_paths(self, page: int) -> ResearchPathsPage:
+        """Page by research path so autonomous attempts stay together."""
+        page_size = policy("behavior", "store.defaults.research_paths_page_size", int)
+        if page_size <= 0:
+            raise PolicyError(
+                "behavior:store.defaults.research_paths_page_size must be positive"
+            )
+        path_id = """
+            CASE WHEN origin = 'desire' AND correlation_id <> ''
+                 THEN correlation_id ELSE id END
+        """
+        async with nullcontext() if self.db.in_transaction else self.db.lock:
+            count_cursor = await self.db.conn.execute(
+                f"SELECT COUNT(DISTINCT {path_id}) AS total FROM research_run"
+            )
+            count = await count_cursor.fetchone()
+            assert count is not None
+            total_pages = max(1, (count["total"] + page_size - 1) // page_size)
+            page = min(page, total_pages)
+            cursor = await self.db.conn.execute(
+                f"""
+                WITH page_paths AS (
+                    SELECT {path_id} AS path_id, MAX(created_at) AS latest
+                    FROM research_run GROUP BY path_id
+                    ORDER BY latest DESC, path_id DESC LIMIT ? OFFSET ?
+                )
+                SELECT page_paths.path_id, research_run.data
+                FROM page_paths JOIN research_run ON ({path_id}) = page_paths.path_id
+                ORDER BY page_paths.latest DESC, page_paths.path_id DESC,
+                         research_run.created_at DESC, research_run.id DESC
+                """,
+                (page_size, (page - 1) * page_size),
+            )
+            rows = await cursor.fetchall()
+        attempts: dict[str, list[dict[str, Any]]] = {}
+        for row in rows:
+            attempts.setdefault(row["path_id"], []).append(json.loads(row["data"]))
+        return {
+            "page": page,
+            "total_pages": total_pages,
+            "paths": [
+                {"id": key, "attempts": group} for key, group in attempts.items()
+            ],
+        }
 
     async def autonomous_research(self, status: str) -> list[dict[str, Any]]:
         async with nullcontext() if self.db.in_transaction else self.db.lock:

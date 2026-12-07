@@ -12,6 +12,7 @@ import { useInnerLifeStore } from "../../stores/innerLifeStore";
 import { useReaderStore } from "../../stores/readerStore";
 import type { BookListItem } from "../../types/api";
 import Avatar from "../inner/Avatar";
+import ReplySpeech, { canSpeakReply } from "../chat/ReplySpeech";
 
 type PetPanel = "fan" | "chat" | "books" | "reading" | "inner";
 
@@ -66,6 +67,7 @@ function PanelCard({ children }: { children: ReactNode }) {
 function ChatPanel({ onBack }: { onBack: () => void }) {
   const messages = useChatStore((s) => s.messages);
   const lastNyx = [...messages].reverse().find((message) => message.role === "nyx");
+  const lastReply = [...messages].reverse().find(canSpeakReply);
   return (
     <section className="pet-panel pet-panel--chat" aria-label={frontendPolicy.copy.PetShell.aria_label_2}>
       <PanelBack onBack={onBack} />
@@ -73,6 +75,7 @@ function ChatPanel({ onBack }: { onBack: () => void }) {
         <span className="pet-dialogue__name"><CurrentName /></span>
         {lastNyx?.content ?? frontendPolicy.copy.PetShell.text}
       </div>
+      {lastReply && <ReplySpeech message={lastReply} />}
       <FloatingInput placeholder={frontendPolicy.copy.PetShell.placeholder} />
     </section>
   );

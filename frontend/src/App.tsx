@@ -32,6 +32,7 @@ import { timePhaseAt } from "./lib/time";
 import { useChatStore } from "./stores/chatStore";
 import { useReaderStore } from "./stores/readerStore";
 import { useSettingsStore } from "./stores/settingsStore";
+import { stopSpeech } from "./stores/speechStore";
 import { applyDesktopMode, isTauriRuntime, type DesktopMode } from "./lib/desktopWindow";
 
 // 字体大小档 → --text-scale 数值（04 书卷风 §4）。
@@ -92,6 +93,8 @@ export default function App() {
 function ConnectedApp({ mobile }: { mobile: boolean }) {
   const selected = useCharacterStore((s) => s.character);
   const generation = useCharacterStore((s) => s.generation);
+  const token = useConnectionStore((s) => s.token);
+  useEffect(() => () => stopSpeech(), [generation, token]);
   const characterError = useCharacterStore((s) => s.error);
   const ready = selected?.status === "RUNNING";
   const status = useSSE(

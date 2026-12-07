@@ -1,6 +1,8 @@
 import readingPolicy from "../../../../nyx/settings/reading.json";
 import { captureScope, isScopeCurrent } from "../../api/characterScope";
 import { getBookParagraphs } from "../../api/client";
+import speechPolicy from "../../../../nyx/settings/speech.json";
+import { speechParts, startSpeech, stopSpeech, toggleSpeech, useSpeechStore } from "../../stores/speechStore";
 import { formatPolicyText } from "../../lib/policy";
 import {
   createElement,
@@ -269,6 +271,8 @@ export default function ReaderView({ mobilePage, onMobilePage, onCloseBook, mobi
   const toolPage = mobile && mobilePage !== "reader" && mobilePage !== "companion" && mobilePage !== "contents";
   const name = useCharacterStore((state) => state.character?.name);
   const bookId = useReaderStore((state) => state.bookId);
+  const speechKey = bookId === null ? null : "book:" + bookId;
+  const speech = useSpeechStore((s) => s.playback?.key === speechKey ? s.playback : null);
   const books = useReaderStore((state) => state.books);
   const totalParagraphs = useReaderStore((state) => state.totalParagraphs);
   const paragraphs = useReaderStore((state) => state.paragraphs);
@@ -323,6 +327,42 @@ export default function ReaderView({ mobilePage, onMobilePage, onCloseBook, mobi
     else setMarkPanel(value);
   };
   const marks = mobile ? mobilePage : markPanel;
+
+  useEffect(() => {
+    if (speechKey === null) return;
+    return () => stopSpeech(speechKey);
+  }, [speechKey, toolPage]);
+
+  const readAloud = () => {
+    if (bookId === null || speechKey === null) return;
+    const first = Math.max(1, useReaderStore.getState().userPosition);
+    startSpeech(speechKey, async function* (signal) {
+      for (let index = first; index <= totalParagraphs && !signal.aborted; index++) {
+        const state = useReaderStore.getState();
+        if (state.bookId !== bookId) return;
+        const inWindow = state.paragraphs.find((item) => item.index === index);
+        const paragraph = inWindow ?? (await getBookParagraphs(bookId, index, index, signal)).find(
+          (item) => item.index === index,
+        );
+        if (signal.aborted) return;
+        if (paragraph === undefined) throw new Error(speechPolicy.copy.unavailable);
+        const parts = [...speechParts(paragraph.text)];
+        if (parts.length === 0) parts.push("");
+        const finish = () => {
+          const reader = useReaderStore.getState();
+          if (reader.bookId !== bookId || signal.aborted) return;
+          if (reader.userPosition !== index) {
+            stopSpeech(speechKey);
+          } else if (index < totalParagraphs) {
+            void reader.jumpToPosition(index + 1);
+          }
+        };
+        for (const [part, text] of parts.entries()) {
+          yield { text, paragraph: index, onFinished: part === parts.length - 1 ? finish : undefined };
+        }
+      }
+    });
+  };
 
   useEffect(() => {
     void loadNotes();
@@ -383,6 +423,7 @@ export default function ReaderView({ mobilePage, onMobilePage, onCloseBook, mobi
       scrollTop: viewport.scrollTop,
     };
     setSelection(null);
+    if (position !== anchor.position && speechKey !== null) stopSpeech(speechKey);
     void syncPosition(position);
   };
 
@@ -485,6 +526,7 @@ export default function ReaderView({ mobilePage, onMobilePage, onCloseBook, mobi
   };
 
   const moveTo = (position: number) => {
+    if (speechKey !== null) stopSpeech(speechKey);
     resetScrollAnchor();
     return jumpToPosition(position);
   };
@@ -567,6 +609,7 @@ export default function ReaderView({ mobilePage, onMobilePage, onCloseBook, mobi
       <button type="button" onClick={() => { setMarks("highlights"); setToolsOpen(false); }}>{readerCopy.button}</button>
       <button type="button" onClick={() => { setMarks("bookmarks"); setToolsOpen(false); }}>{readerCopy.button_2}</button>
       {readCount >= 1 && <button type="button" onClick={() => {
+        if (speechKey !== null) stopSpeech(speechKey);
         resetScrollAnchor();
         void reread();
         setToolsOpen(false);
@@ -578,6 +621,26 @@ export default function ReaderView({ mobilePage, onMobilePage, onCloseBook, mobi
       }}>{readerCopy.button_4}</button>
       {mobile && mobileTools && <div className="reader-tools__navigation" onClick={() => setToolsOpen(false)}>{mobileTools}</div>}
     </div>}
+  </div>;
+
+  const speechCopy = speechPolicy.copy;
+  const speechLabel = speech?.status === "playing" ? speechCopy.pause :
+    speech?.status === "paused" ? speechCopy.resume :
+    speech?.status === "failed" ? speechCopy.retry : speechCopy.start_reading;
+  const speechControls = <div className="reader-speech">
+    {speech?.status !== "loading" && <button type="button" className="reader-tool"
+      disabled={bookId === null || totalParagraphs === 0}
+      onClick={() => {
+        if (speechKey !== null && (speech?.status === "playing" || speech?.status === "paused")) {
+          toggleSpeech(speechKey);
+        } else {
+          readAloud();
+        }
+      }}>{speechLabel}</button>}
+    {speechKey !== null && speech && speech.status !== "failed" &&
+      <button type="button" className="reader-tool reader-tool--icon" aria-label={speechCopy.stop}
+        title={speechCopy.stop} onClick={() => stopSpeech(speechKey)}>■</button>}
+    {speech?.message && <small role="status">{speech.message}</small>}
   </div>;
 
   const body = <>
@@ -634,6 +697,7 @@ export default function ReaderView({ mobilePage, onMobilePage, onCloseBook, mobi
           {currentBookmark === undefined ? "☆" : "★"}
         </button>}
       </header>
+      {speechControls}
       <div className="reader__body">
         <div className="reader__viewport">
           <div
@@ -656,11 +720,14 @@ export default function ReaderView({ mobilePage, onMobilePage, onCloseBook, mobi
                 if (paragraph.index === nyxPosition) {
                   classes.push("reader-text__para--nyx");
                 }
+                const spoken = speech?.paragraph === paragraph.index && speech.status !== "failed";
+                if (spoken) classes.push("reader-text__para--speaking");
                 return (
                   <article
                     key={paragraph.id}
                     className={classes.join(" ")}
                     data-paragraph-id={paragraph.id}
+                    aria-current={spoken ? "true" : undefined}
                     ref={(element) => {
                       if (element !== null) {
                         paraRefs.current.set(paragraph.index, element);

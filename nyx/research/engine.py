@@ -6,6 +6,7 @@ import json
 import logging
 import math
 import time
+import unicodedata
 from collections.abc import Awaitable, Callable
 from copy import deepcopy
 from dataclasses import replace
@@ -57,6 +58,14 @@ def should_explore(last_explored_at: float, rate_limit_hours: int, now: float) -
     精力不再单独卡：探索消耗 -30，精力不足由 build_schedule 的 REST 穿插兜底。
     """
     return now - last_explored_at >= rate_limit_hours * SECONDS_PER_HOUR
+
+
+def question_key(text: str) -> str:
+    return "".join(
+        char
+        for char in unicodedata.normalize("NFKC", text).casefold()
+        if char.isalnum()
+    )
 
 
 class ResearchState(TypedDict):
@@ -204,13 +213,42 @@ class ResearchEngine:
                 )
             return await saved()
 
-        async def scope_check(_state: ResearchState) -> ResearchState:
-            assessment = await self._ask(
-                activity, checkpoint, "scope", _SCOPE_SYSTEM,
+        async def recall(_state: ResearchState) -> ResearchState:
+            result = await self._memory.search_knowledge(checkpoint["initial_question"])
+            checkpoint["knowledge_memory"] = result
+            checkpoint.setdefault("knowledge_sources", []).extend(result["chunks"])
+            checkpoint["actions"].append(
                 {
-                    "scope": checkpoint["scope"],
-                    "question": checkpoint["initial_question"],
-                },
+                    "name": "knowledge_search",
+                    "text": checkpoint["initial_question"],
+                    "status": "success",
+                    "ok": True,
+                }
+            )
+            return await saved()
+
+        async def scope_check(_state: ResearchState) -> ResearchState:
+            instruction = _SCOPE_SYSTEM
+            context: dict[str, Any] = {
+                "scope": checkpoint["scope"],
+                "question": checkpoint["initial_question"],
+            }
+            if checkpoint.get("autonomous"):
+                instruction += policy(
+                    "research", "engine.autonomous_scope_instruction", str
+                )
+                context.update(
+                    knowledge_memory=checkpoint.get("knowledge_memory", {}),
+                    previous_clarifications=checkpoint.get(
+                        "previous_clarifications", []
+                    ),
+                )
+            assessment = await self._ask(
+                activity,
+                checkpoint,
+                "scope",
+                instruction,
+                context,
             )
             decision = assessment.get("decision")
             reason = assessment.get("reason")
@@ -242,6 +280,8 @@ class ResearchEngine:
                 return "summarize"
             if checkpoint["source_pending"] is not None:
                 return "source_check"
+            if checkpoint.get("autonomous") and "knowledge_memory" not in checkpoint:
+                return "recall"
             if checkpoint.get("next_action"):
                 action = checkpoint["next_action"].get("action")
                 return action if action in actions else "invalid_action"
@@ -294,23 +334,37 @@ class ResearchEngine:
                  if key in action}
                 for action in actions[recent_index:]
             )
+            instruction = _DECIDE_SYSTEM + policy(
+                "research", "engine.decision_scope_instruction", str
+            )
+            autonomous_context: dict[str, Any] = {}
+            if checkpoint.get("autonomous"):
+                instruction += policy(
+                    "research", "engine.autonomous_decision_instruction", str
+                )
+                autonomous_context.update(
+                    knowledge_memory=checkpoint.get("knowledge_memory", {}),
+                    previous_clarifications=checkpoint.get(
+                        "previous_clarifications", []
+                    ),
+                )
             decision = await self._ask(
                 activity,
                 checkpoint,
                 "decide",
-                _DECIDE_SYSTEM + policy(
-                    "research", "engine.decision_scope_instruction", str
-                ),
+                instruction,
                 {
+                    **autonomous_context,
                     "initial_question": checkpoint["initial_question"],
                     "question": checkpoint["question"],
                     "scope": checkpoint.get("scope"),
                     "user_answers": [
-                        action["text"] for action in checkpoint["actions"]
+                        action["text"]
+                        for action in checkpoint["actions"]
                         if action.get("name") == "user_answer"
                     ],
                     "findings": [
-                        finding[:context["finding_chars"]]
+                        finding[: context["finding_chars"]]
                         for finding in recent_findings
                     ],
                     "previous_research": checkpoint.get("previous_research", []),
@@ -362,14 +416,42 @@ class ResearchEngine:
             return await saved()
 
         async def ask_user(_state: ResearchState) -> ResearchState:
-            question = checkpoint["next_action"].get("question")
+            action = checkpoint["next_action"]
+            question = action.get("question")
             if not isinstance(question, str) or not question.strip():
                 raise ValueError(policy("research", "engine.copy.ask_user_text", str))
             question = question.strip()
+            if checkpoint.get("autonomous"):
+                topic_key = question_key(checkpoint["initial_question"])
+                previous = next(
+                    (
+                        item
+                        for item in checkpoint.get("previous_clarifications", [])
+                        if item["topic_key"] == topic_key
+                    ),
+                    None,
+                )
+                if (previous and "answer" in previous) or any(
+                    item.get("name") == "user_answer"
+                    and question_key(item.get("question", "")) == question_key(question)
+                    for item in checkpoint["actions"]
+                ):
+                    checkpoint.update(
+                        state="summarizing", next_action=None, pruned=True
+                    )
+                    checkpoint["stop_reason"] = policy(
+                        "research", "engine.copy.clarification_answered", str
+                    )
+                    return await saved()
+                if previous:
+                    question = previous["question"]
+                    action = {**action, "source": previous["source"]}
             checkpoint["waiting_question"] = question
-            source = checkpoint["next_action"].get("source")
+            source = action.get("source")
             if isinstance(source, str) and source.strip():
                 checkpoint["waiting_source"] = source.strip()
+            if action.get("fallback"):
+                checkpoint["waiting_fallback"] = True
             checkpoint["state"] = "waiting_user"
             checkpoint["actions"].append(
                 {
@@ -479,7 +561,9 @@ class ResearchEngine:
             checkpoint["state"] = "summarizing"
             await saved()
             if not checkpoint["summary_done"]:
-                if checkpoint["findings"]:
+                if checkpoint["findings"] or (
+                    checkpoint.get("knowledge_sources") and not checkpoint.get("pruned")
+                ):
                     checkpoint["judged"] = await self._summarize(activity, checkpoint)
                 else:
                     checkpoint["judged"] = {
@@ -490,6 +574,27 @@ class ResearchEngine:
                         or policy("research", "engine.copy.summarize_text_7", str),
                         "unresolved_questions": [checkpoint["question"]],
                     }
+                if (
+                    checkpoint.get("autonomous")
+                    and not checkpoint.get("pruned")
+                    and not checkpoint["judged"].get("core_discovery")
+                    and not any(
+                        a.get("name") == "user_answer" for a in checkpoint["actions"]
+                    )
+                ):
+                    checkpoint.update(
+                        state="deciding",
+                        next_action={
+                            "action": "ask_user",
+                            "fallback": True,
+                            "question": policy(
+                                "research",
+                                "engine.copy.autonomous_fallback_question",
+                                str,
+                            ),
+                        },
+                    )
+                    return await saved()
                 checkpoint["summary_done"] = True
                 judged = _checkpoint_judged(checkpoint)
                 checkpoint["unresolved_questions"] = _str_list(
@@ -579,6 +684,7 @@ class ResearchEngine:
         }
         graph = StateGraph(ResearchState)
         graph.add_node("select_topic", observed("select_topic", select_topic))
+        graph.add_node("recall", observed("recall", recall))
         graph.add_node("scope_check", observed("scope_check", scope_check))
         graph.add_node("decide", observed("decide", decide))
         for name in actions - {"finish", "ask_user"}:
@@ -598,19 +704,20 @@ class ResearchEngine:
         graph.set_entry_point("select_topic")
         for name in (
             "select_topic",
+            "recall",
             "scope_check",
             "decide",
             "invalid_action",
             "ask_user",
             "commit",
             "reject",
+            "summarize",
         ):
             graph.add_conditional_edges(name, route)
         graph.add_conditional_edges("source_check", after_check)
         graph.add_edge("evidence", "digest")
         graph.add_edge("digest", "commit")
         graph.add_edge("finish", "summarize")
-        graph.add_edge("summarize", "settle")
         graph.add_edge("settle", END)
         try:
             await graph.compile().ainvoke(
@@ -1122,9 +1229,20 @@ class ResearchEngine:
                 status = "success"
             except (TimeoutError, APITimeoutError) as error:
                 status = "timeout"
+                if (
+                    checkpoint.get("autonomous")
+                    and not timing.request_started
+                    and timing.queue_seconds
+                ):
+                    status = "queue_timeout"
+                    checkpoint["elapsed_seconds"] -= timing.queue_seconds
+                    raise ResearchScopeTimeout(
+                        policy("research", "engine.copy.scope_queue_timeout", str)
+                    ) from error
                 remaining = self._deadline - time.monotonic()
                 max_retries = policy("research", "engine.scope_max_retries", int)
-                if len(attempts) < max_retries and remaining > reserve:
+                request_timeouts = sum(a["status"] == "timeout" for a in attempts)
+                if request_timeouts < max_retries and remaining > reserve:
                     raise ResearchScopeTimeout(message) from error
                 raise TimeoutError(message) from error
             except Exception:
@@ -1186,11 +1304,16 @@ class ResearchEngine:
         checkpoint: dict[str, Any],
     ) -> dict[str, Any]:
         related = await self._memory.search(str(checkpoint["initial_question"]))
+        instruction = _EXPLORATION_FINALIZE_SYSTEM
+        if checkpoint.get("autonomous"):
+            instruction += policy(
+                "research", "engine.autonomous_finalize_instruction", str
+            )
         result = await self._ask(
             activity,
             checkpoint,
             "finalize",
-            _EXPLORATION_FINALIZE_SYSTEM,
+            instruction,
             {
                 "seed_topic": checkpoint["initial_question"],
                 "question": checkpoint["question"],

@@ -399,9 +399,7 @@ class DesireLifecycle:
                     else None
                 )
                 desire_id = str(uuid4())
-                related_history = await self._related_history(
-                    seed, [item for item in history if item.get("core_discovery")]
-                )
+                related_history = await self._related_history(seed, history)
                 related_memories = []
                 if target.type is DesireType.EXPLORATION and seed:
                     limit = policy(
@@ -492,6 +490,7 @@ class DesireLifecycle:
                         and item.get("desire_id") not in expired
                     )
                     or item.get("outcome") in {"pruned", "exhausted"}
+                    or item.get("waiting_question")
                 )
                 and item.get("question")
             ]
@@ -585,7 +584,13 @@ class DesireLifecycle:
                 "desire", "lifecycle.parameters.related_history_value_factor", float
             ):
                 scored.append((score, item))
-        scored.sort(key=lambda pair: pair[0], reverse=True)
+        scored.sort(
+            key=lambda pair: (
+                bool(pair[1].get("waiting_question") or pair[1].get("user_answer")),
+                pair[0],
+            ),
+            reverse=True,
+        )
         return [
             item
             for _score, item in scored[

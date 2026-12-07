@@ -25,6 +25,7 @@ from nyx.transports.outbox import TransportOutbox
 from nyx.types import Activity, LlmMessage, LLMOutput
 
 REFLECTION_DURING_RESEARCH = "reflection-during-research"
+HELD_BACKGROUND = "held-background"
 
 
 class Model:
@@ -37,6 +38,8 @@ class Model:
         self.release_chat = asyncio.Event()
         self.reflection_queued = asyncio.Event()
         self.reflection_started = asyncio.Event()
+        self.background_held = asyncio.Event()
+        self.release_background = asyncio.Event()
         self.replies: list[str] = []
 
     async def ainvoke(self, messages: list[Any], **_kwargs: Any) -> AIMessage:
@@ -46,6 +49,9 @@ class Model:
         elif output_type == "reflection":
             if correlation == REFLECTION_DURING_RESEARCH:
                 self.reflection_started.set()
+            if correlation == HELD_BACKGROUND:
+                self.background_held.set()
+                await self.release_background.wait()
             data = {"summary": "完成反思。", "patches": []}
         elif output_type == "reply":
             if self.research_started.is_set():
@@ -70,6 +76,16 @@ class Model:
         if "超时" in question and not self.retried:
             self.retried = True
             await asyncio.Event().wait()
+        if "兜底" in question:
+            data = json.loads(messages[-1].content)
+            assert data["knowledge_memory"] == {"facts": [], "chunks": []}
+            if "改写" in question:
+                assert any(
+                    item.get("answer") == "这一段还没写到。"
+                    for item in data["previous_clarifications"]
+                )
+                return {"decision": "prune", "reason": "作者已说明这一段还没写到"}
+            return {"decision": "aligned", "reason": "与作品相关"}
         return {
             "decision": "ask_user", "reason": "缺少正文",
             "question": (
@@ -255,6 +271,67 @@ async def main() -> None:
         assert all(a["request_started"] for a in attempts)
         assert attempts[0]["request_seconds"] >= 0.1
         print("PASS timeout saves timing and retries from the existing checkpoint")
+
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=build_app(app)),
+            base_url="http://127.0.0.1:8000",
+        ) as client:
+            missing = await start("兜底查《待完稿验收小说》的原文")
+            row = await research.store.get("research_run", missing)
+            assert row and row["status"] == "waiting_user"
+            checkpoint = row["activity"]["progress"]["exploration"]
+            assert [a["name"] for a in checkpoint["actions"]] == [
+                "select_topic", "knowledge_search", "finish", "ask_user",
+            ]
+            reply = await client.post("/api/chat", json={
+                "message": "这一段还没写到。", "reply_to": row["chat_attempt_id"],
+            })
+            assert reply.status_code == 200
+            async with asyncio.timeout(10):
+                while True:
+                    row = await research.store.get("research_run", missing)
+                    if row and row["status"] == "paused":
+                        break
+                    await asyncio.sleep(0.01)
+            duplicate = await start("改写兜底查《待完稿验收小说》的原文")
+            duplicate_row = await research.store.get("research_run", duplicate)
+            assert duplicate_row and duplicate_row["result"]["outcome"] == "pruned"
+            assert "chat_attempt_id" not in duplicate_row
+            await app.activity.resume_pending_research(time.time())
+            async with asyncio.timeout(10):
+                while True:
+                    row = await research.store.get("research_run", missing)
+                    if row and row.get("settled") and not await app.activity.get_current():
+                        break
+                    await asyncio.sleep(0.01)
+            print("PASS automatic memory lookup, chat fallback and prior author answer")
+
+        blocker = asyncio.create_task(research.llm.complete(
+            [], module="behavior", output_type="reflection",
+            correlation_id=HELD_BACKGROUND,
+        ))
+        try:
+            await model.background_held.wait()
+            with patch("nyx.research.engine.policy", side_effect=short_scope):
+                queued = await start("排队时查《排队验收小说》的出处")
+            row = await research.store.get("research_run", queued)
+            assert row and row["status"] == "paused" and not row.get("settled")
+            checkpoint = row["activity"]["progress"]["exploration"]
+            assert checkpoint["scope_attempts"][0]["status"] == "queue_timeout"
+            assert not checkpoint["scope_attempts"][0]["request_started"]
+            assert checkpoint["elapsed_seconds"] < 0.2
+        finally:
+            model.release_background.set()
+            await blocker
+        await app.activity.resume_pending_research(row["resume_requested_at"])
+        async with asyncio.timeout(10):
+            while True:
+                row = await research.store.get("research_run", queued)
+                if row and row["status"] == "waiting_user":
+                    break
+                await asyncio.sleep(0.01)
+        print("PASS background queue timeout leaves working time and resumes")
+
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=build_app(app)),
             base_url="http://127.0.0.1:8000",

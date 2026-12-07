@@ -160,7 +160,7 @@ class ActivityStore:
         async with self._operation():
             cursor = await self._db.conn.execute(
                 f"SELECT {_COLS} FROM activity WHERE type = 'free_exploration' "
-                "AND status IN ('completed', 'incomplete') "
+                "AND status IN ('completed', 'incomplete', 'paused') "
                 "ORDER BY started_at DESC"
             )
             rows = await cursor.fetchall()
@@ -176,6 +176,22 @@ class ActivityStore:
             )
             raw_goal = progress.get("goal", {})
             goal = cast(dict[str, Any], raw_goal) if isinstance(raw_goal, dict) else {}
+            clarification = next(
+                (
+                    item
+                    for item in reversed(exploration.get("actions", []))
+                    if item.get("name") == "user_answer"
+                ),
+                None,
+            )
+            waiting_question = exploration.get("waiting_question")
+            if activity.status is ActivityStatus.PAUSED and not (
+                waiting_question or clarification
+            ):
+                continue
+            summary_limit = policy(
+                "activity", "store.parameters.result_summary_max_chars", int
+            )
             history.append(
                 {
                     "activity_id": activity.id,
@@ -198,6 +214,15 @@ class ActivityStore:
                             "activity", "store.parameters.result_summary_max_chars", int
                         )
                     ],
+                    "waiting_question": str(waiting_question or "")[:summary_limit],
+                    "answered_question": str(clarification.get("question", ""))[
+                        :summary_limit
+                    ]
+                    if clarification
+                    else "",
+                    "user_answer": str(clarification["text"])[:summary_limit]
+                    if clarification
+                    else "",
                     "failure_reason": exploration.get("failure_reason")
                     or result.get("failure_reason")
                     or progress.get("error")

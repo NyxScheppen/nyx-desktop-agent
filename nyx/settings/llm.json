@@ -5,6 +5,9 @@
       "openai": "https://api.openai.com/v1",
       "ollama": "http://localhost:11434/v1"
     },
+    "single_attempt_models": {
+      "deepseek": {"deepseek-v4-pro": "deepseek-v4.1-flash"}
+    },
     "chat_output_types": {
       "expression": [
         "reply_disposition",

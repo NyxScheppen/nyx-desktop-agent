@@ -5,7 +5,6 @@ import hashlib
 import logging
 import re
 import time
-import unicodedata
 from collections.abc import Awaitable, Callable
 from dataclasses import asdict
 from typing import Any, cast
@@ -22,7 +21,12 @@ from nyx.events.event import internal_event
 from nyx.llm.client import LlmClient
 from nyx.memory.facade import MemoryFacade
 from nyx.policy import policy
-from nyx.research.engine import ResearchEngine, ResearchScopeTimeout, ResearchWaiting
+from nyx.research.engine import (
+    ResearchEngine,
+    ResearchScopeTimeout,
+    ResearchWaiting,
+    question_key,
+)
 from nyx.tools.registry import ToolRegistry
 from nyx.types import Activity
 
@@ -31,10 +35,15 @@ _LOGGER = logging.getLogger(__name__)
 
 def _chat_question_text(runs: list[dict[str, Any]]) -> str:
     topics: dict[str, str] = {}
+    seen: set[str] = set()
     for run in runs:
         checkpoint = run["activity"]["progress"]["exploration"]
         topic = (checkpoint.get("initial_question") or run["question"]).strip()
-        topics.setdefault(topic, checkpoint["waiting_question"].strip())
+        question = checkpoint["waiting_question"].strip()
+        key = question_key(topic if checkpoint.get("waiting_fallback") else question)
+        if key not in seen:
+            seen.add(key)
+            topics.setdefault(topic, question)
     if len(topics) == 1:
         topic, question = next(iter(topics.items()))
         return policy("research", "service.copy.chat_question", str).format(
@@ -94,6 +103,65 @@ class ResearchService:
     def cancellation_requested(self, run_id: str) -> bool:
         return run_id in self._cancel_requested
 
+    async def _previous_clarifications(
+        self,
+        activity: Activity,
+        run_id: str,
+    ) -> list[dict[str, str]]:
+        records = await self.store.list_records(
+            "research_run", policy("research", "service.history_limit", int)
+        )
+        scope: dict[str, Any] = activity.progress.get("research_scope") or {}
+        parent = activity.progress.get("parent_long_term_id")
+        question = activity.progress["exploration"].get(
+            "initial_question"
+        ) or scope.get("topic", activity.progress.get("intent", ""))
+        title_pattern = policy(
+            "research", "service.question_source_pattern", re.Pattern[str]
+        )
+        titles = {question_key(title) for title in title_pattern.findall(question)}
+        limit = policy(
+            "research", "service.parameters.run_previous_research_chars_or_items", int
+        )
+        chars = policy("research", "engine.context.history_chars", int)
+        history: list[dict[str, str]] = []
+        for record in records:
+            if record["id"] == run_id or record["origin"] != "desire":
+                continue
+            previous = record["activity"]["progress"]
+            if not (
+                (parent and previous.get("parent_long_term_id") == parent)
+                or question_key(record["question"]) == question_key(question)
+                or titles.intersection(
+                    map(question_key, title_pattern.findall(record["question"]))
+                )
+            ):
+                continue
+            checkpoint = previous.get("exploration", {})
+            for item in reversed(checkpoint.get("actions", [])):
+                if item.get("name") == "user_answer":
+                    history.append(
+                        {
+                            "topic_key": question_key(record["question"]),
+                            "topic": record["question"][:chars],
+                            "question": str(item.get("question", ""))[:chars],
+                            "answer": item["text"][:chars],
+                        }
+                    )
+                    break
+            if record["status"] == "waiting_user" and not record.get(
+                "cancel_requested"
+            ):
+                history.append(
+                    {
+                        "topic_key": question_key(record["question"]),
+                        "topic": record["question"][:chars],
+                        "question": checkpoint["waiting_question"][:chars],
+                        "source": checkpoint.get("waiting_source", "")[:chars],
+                    }
+                )
+        return history[:limit]
+
     async def chat_questions(self) -> dict[str, tuple[str, str]]:
         """Bind waiting research to the first pending question for its source."""
         groups: dict[str, list[dict[str, Any]]] = {}
@@ -111,13 +179,14 @@ class ResearchService:
                     title_pattern.findall(question)
                     or title_pattern.findall(record["question"])
                 )
-                source = checkpoint.get("waiting_source") or question
+                source = checkpoint.get("waiting_source") or (
+                    record["question"]
+                    if checkpoint.get("waiting_fallback")
+                    else question
+                )
                 if titles:
                     source = titles[0]
-                key = "".join(
-                    char for char in unicodedata.normalize("NFKC", source).casefold()
-                    if char.isalnum()
-                )
+                key = question_key(source) or question_key(record["question"])
                 attempt_id = (
                     by_source.get(key) or record.get("chat_attempt_id") or str(uuid4())
                 )
@@ -169,6 +238,10 @@ class ResearchService:
             }
         )
         checkpoint.pop("waiting_source", None)
+        if checkpoint.pop("waiting_fallback", False):
+            # The reply opens one new search phase with the existing evidence intact.
+            checkpoint.update(steps=0, searches=0, elapsed_seconds=0, tokens=0)
+            checkpoint.update(summary_done=False, judged=None, stop_reason="")
         checkpoint["state"] = "deciding"
         checkpoint["question"] += (
             policy("research", "service.copy.resume_text_3", str) + answer
@@ -469,6 +542,13 @@ class ResearchService:
                 },
             )
 
+        checkpoint = activity.progress["exploration"]
+        checkpoint["autonomous"] = origin == "desire"
+        if checkpoint["autonomous"]:
+            checkpoint["previous_clarifications"] = await self._previous_clarifications(
+                activity,
+                run_id,
+            )
         engine = ResearchEngine(
             self.llm,
             self.evaluator,

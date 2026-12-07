@@ -98,11 +98,14 @@ class LlmClient:
         model_name: str,
         model_factory: Callable[[], BaseChatModel] | None = None,
         single_attempt_factory: Callable[[], BaseChatModel] | None = None,
+        *,
+        single_attempt_model_name: str | None = None,
     ) -> None:
         self._model = model
         self._model_name = model_name
         self._model_factory = model_factory
         self._single_attempt_factory = single_attempt_factory
+        self._single_attempt_model_name = single_attempt_model_name or model_name
         self._single_attempt_model: BaseChatModel | None = None
         self._model_lock = threading.Lock()
         self._chat_lock = asyncio.Lock()
@@ -127,11 +130,21 @@ class LlmClient:
                 )
             )
 
-        def create_model(max_retries: int = config.max_retries) -> BaseChatModel:
+        single_attempt_models = policy(
+            "llm", "client.single_attempt_models", dict[str, dict[str, str]],
+        )
+        single_attempt_model_name = single_attempt_models.get(config.provider, {}).get(
+            config.model, config.model,
+        )
+
+        def create_model(
+            max_retries: int = config.max_retries,
+            model_name: str = config.model,
+        ) -> BaseChatModel:
             from pydantic import SecretStr
 
             return ChatOpenAI(
-                model=config.model,
+                model=model_name,
                 api_key=SecretStr(api_key),
                 base_url=base_url,
                 timeout=config.timeout,
@@ -141,7 +154,10 @@ class LlmClient:
 
         return cls(
             None, model_name=config.model, model_factory=create_model,
-            single_attempt_factory=lambda: create_model(max_retries=0),
+            single_attempt_factory=lambda: create_model(
+                max_retries=0, model_name=single_attempt_model_name,
+            ),
+            single_attempt_model_name=single_attempt_model_name,
         )
 
     def _get_model(self) -> BaseChatModel:
@@ -160,6 +176,7 @@ class LlmClient:
         return LlmClient(
             self._model, self._model_name, self._get_model,
             self._single_attempt_factory,
+            single_attempt_model_name=self._single_attempt_model_name,
         )
 
     def _get_single_attempt_model(self) -> BaseChatModel:
@@ -265,7 +282,11 @@ class LlmClient:
         return LLMOutput(
             module=module,
             type=output_type,
-            model=self._model_name,
+            model=(
+                self._single_attempt_model_name
+                if single_attempt_timing is not None and self._single_attempt_factory
+                else self._model_name
+            ),
             content=content,
             correlation_id=correlation_id,
             tool_calls=tool_calls,

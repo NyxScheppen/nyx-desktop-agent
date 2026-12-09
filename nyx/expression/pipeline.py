@@ -863,7 +863,11 @@ def build_reply_graph(deps: ReplyDeps) -> CompiledStateGraph[ReplyState]:
                     correlation_id=state["correlation_id"],
                     json_mode=True,
                 )
-            except Exception:
+            except Exception as exc:
+                _LOGGER.warning(
+                    policy("expression", "pipeline.copy.reply_request_failed", str),
+                    state["correlation_id"], type(exc).__name__,
+                )
                 return think, speak, needs_continuation
             try:
                 parsed = _parse_reply(output.content)
@@ -873,7 +877,11 @@ def build_reply_graph(deps: ReplyDeps) -> CompiledStateGraph[ReplyState]:
             try:
                 await deps.evaluator.evaluate(_voice_output(output, "think", parsed[0]))
                 await deps.evaluator.evaluate(_voice_output(output, "speak", parsed[1]))
-            except Exception:
+            except Exception as exc:
+                _LOGGER.warning(
+                    policy("expression", "pipeline.copy.reply_evaluation_failed", str),
+                    state["correlation_id"], type(exc).__name__,
+                )
                 return think, speak, needs_continuation
             fallback = False
             return parsed
@@ -883,8 +891,11 @@ def build_reply_graph(deps: ReplyDeps) -> CompiledStateGraph[ReplyState]:
             if parsed_reply is None:
                 return {"needs_refresh": True}
             think, speak, needs_continuation = parsed_reply
-        except ValueError:
-            pass  # Invalid output exhausted the shared validation budget.
+        except ValueError as error:
+            _LOGGER.warning(
+                policy("expression", "pipeline.copy.reply_validation_exhausted", str),
+                state["correlation_id"], type(error).__name__,
+            )
         return {
             "think": [] if fallback else [*state["think"], think],
             "speak": [speak] if fallback else [*state["speak"], speak],

@@ -272,6 +272,22 @@ async def reconsider(app):
     await expression_delivery(app, tick.id, "initiate_chat_check")
 
 
+async def reply_decision_timeout(folder, postgres):
+    model = Model(pause="reply_disposition")
+    with patch("nyx.expression.facade._INITIAL_REPLY_DECISION_TIMEOUT_SECONDS", .2):
+        async with fixture(folder, model, fast=True, postgres=postgres) as (_, client, _):
+            async with stream(client) as queue:
+                identity = await send(client, "你好")
+                await asyncio.wait_for(model.entered.wait(), 5)
+                reply = await terminal(queue, identity)
+    assert reply["reply_complete"] is True
+    assert reply.get("response_kind") != "fallback"
+    assert [kind for kind, cid, _ in model.calls if cid == identity][:2] == [
+        "reply_disposition", "reply",
+    ]
+    report("reply-decision-timeout", [identity])
+
+
 async def reply_disposition(folder, postgres):
     note = "路边的梧桐叶落了，随手记一下。"
     question = "以前你会给树取名字吗？"
@@ -884,6 +900,7 @@ async def main(args):
             await mixed_entry(folder / "E10", args.postgres)
             await pending_recovery(folder / "E11", args.postgres)
             await reply_disposition(folder / "disposition", args.postgres)
+            await reply_decision_timeout(folder / "decision-timeout", args.postgres)
             await direct_and_legacy(folder / "E12", args.postgres)
             print(json.dumps({"result": "PASS", "real_browser": "NOT_RUN", "real_model": "NOT_RUN", "postgres": "PASS" if args.postgres else "NOT_RUN"}), flush=True)
         except BaseException:

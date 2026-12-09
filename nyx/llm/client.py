@@ -14,7 +14,7 @@ if TYPE_CHECKING:
     from langchain_core.messages import AIMessage, BaseMessage
 
 from nyx.config import ConfigError, LlmConfig
-from nyx.policy import policy
+from nyx.policy import PolicyError, policy
 from nyx.types import LlmMessage, LLMOutput
 
 
@@ -62,6 +62,11 @@ _PROVIDER_BASE_URLS = policy("llm", "client._PROVIDER_BASE_URLS", dict[str, str]
 _CHAT_OUTPUT_TYPES = policy(
     "llm", "client.chat_output_types", dict[str, frozenset[str]]
 )
+_REPLY_REQUEST_TIMEOUT_SECONDS = policy(
+    "llm", "client.reply_request_timeout_seconds", float,
+)
+if _REPLY_REQUEST_TIMEOUT_SECONDS <= 0:
+    raise PolicyError("llm.client.reply_request_timeout_seconds")
 
 
 def resolve_base_url(provider: str, base_url: str | None) -> str | None:
@@ -256,6 +261,8 @@ class LlmClient:
             kwargs["response_format"] = {"type": "json_object"}
         if tools:
             kwargs["tools"] = tools  # OpenAI 兼容 function calling 工具定义
+        if module == "expression" and output_type == "reply":
+            kwargs["timeout"] = _REPLY_REQUEST_TIMEOUT_SECONDS
         chat_types = _CHAT_OUTPUT_TYPES.get(module)
         chat = not background and chat_types is not None and output_type in chat_types
         response = await self._invoke(

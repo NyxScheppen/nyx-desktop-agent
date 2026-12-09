@@ -105,6 +105,11 @@ from nyx.types import (
 )
 
 _LOGGER = logging.getLogger(__name__)
+_INITIAL_REPLY_DECISION_TIMEOUT_SECONDS = policy(
+    "expression", "reply_disposition.initial_timeout_seconds", float,
+)
+if _INITIAL_REPLY_DECISION_TIMEOUT_SECONDS <= 0:
+    raise PolicyError("expression.reply_disposition.initial_timeout_seconds")
 ReplyDecision = Literal["reply", "recorded", "deferred"]
 _RESTORABLE_HISTORY_EVENTS = (
     EventType.USER_MESSAGE,
@@ -573,7 +578,8 @@ class ExpressionFacade:
             raise PolicyError("expression.reply_disposition.initial_failure_decision")
         state = await self._inner_life.get_state()
         try:
-            decision = await self._reply_decision(event, state, reconsider=False)
+            async with asyncio.timeout(_INITIAL_REPLY_DECISION_TIMEOUT_SECONDS):
+                decision = await self._reply_decision(event, state, reconsider=False)
         except PolicyError:
             raise
         except Exception:

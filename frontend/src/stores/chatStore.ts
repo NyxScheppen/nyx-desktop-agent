@@ -7,6 +7,7 @@ import {
   getEventsLog,
   getChatPending,
   getPendingQuestions,
+  answerResearchQuestion as postResearchQuestionAnswer,
   pauseQuestion,
   postChat,
   postChatPhoto,
@@ -105,6 +106,9 @@ type ChatState = {
   selectQuestion: (attemptId: string | null) => void;
   pauseQuestion: (attemptId: string) => Promise<boolean>;
   resumeQuestion: (attemptId: string) => Promise<boolean>;
+  answerResearchQuestion: (
+    attemptId: string, answer: string, requestId: string,
+  ) => Promise<boolean>;
   clearUnreadProactive: () => void;
   markTyped: (id: string) => void;
   markSeen: (id: string) => void;
@@ -510,6 +514,26 @@ export const useChatStore = create<ChatState>((set, get) => {
     },
     setDiscussionMode: (mode) => set({ discussionMode: mode }),
     selectQuestion: (attemptId) => set({ replyTargetId: attemptId }),
+    answerResearchQuestion: async (attemptId, answer, requestId) => {
+      const scope = captureScope();
+      const version = generation;
+      const commit = scopedSetter(set);
+      try {
+        await postResearchQuestionAnswer(attemptId, answer, requestId);
+        if (!isScopeCurrent(scope) || version !== generation) return false;
+        commit((s) => ({
+          messages: s.messages.map((message) =>
+            message.attempt_id === attemptId
+              ? { ...message, question_status: "answered" }
+              : message,
+          ),
+        }));
+        return true;
+      } catch (error) {
+        if (!isScopeCurrent(scope) || version !== generation) return false;
+        throw error;
+      }
+    },
     pauseQuestion: async (attemptId) => {
       const scope = captureScope();
       const commit = scopedSetter(set);

@@ -44,6 +44,7 @@
       "api_pause_question_text": "提问不存在",
       "api_pause_question_text_2": "提问当前不可暂停",
       "api_resume_question_text": "提问当前不可恢复",
+      "api_research_question_answer_text": "这条研究问题已处理或不可继续回复",
       "api_events_log_text": "事件游标不属于该角色",
       "api_books_text": "仅支持 .epub、.txt、.md 文件",
       "api_books_text_2": "导入作品失败: %s",

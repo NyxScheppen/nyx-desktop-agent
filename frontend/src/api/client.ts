@@ -366,6 +366,16 @@ export async function resumeQuestion(attemptId: string): Promise<PendingQuestion
   });
 }
 
+export async function answerResearchQuestion(
+  attemptId: string, answer: string, requestId: string,
+): Promise<void> {
+  await request(`${BASE_URL}/api/questions/${encodeURIComponent(attemptId)}/answer`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ answer, request_id: requestId }),
+  });
+}
+
 export async function getState(): Promise<CurrentState> {
   return request<CurrentState>(`${BASE_URL}/api/state`);
 }
@@ -816,8 +826,10 @@ export async function getBehaviorReflections(): Promise<import("../stores/behavi
 export async function getSkillVersions(name: string): Promise<import("../stores/behaviorStore").SkillVersion[]> {
   return request(`${BASE_URL}/api/skills/${encodeURIComponent(name)}/versions`);
 }
-export async function resumeResearch(id: string, answer: string): Promise<unknown> {
-  return request(`${BASE_URL}/api/research/runs/${encodeURIComponent(id)}/resume?answer=${encodeURIComponent(answer)}`, { method: "POST" });
+export async function resumeResearch(id: string): Promise<unknown> {
+  return request(`${BASE_URL}/api/research/runs/${encodeURIComponent(id)}/resume`, {
+    method: "POST",
+  });
 }
 
 export async function cancelResearch(id: string): Promise<unknown> {

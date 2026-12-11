@@ -497,6 +497,49 @@ input:disabled::file-selector-button { opacity: .5; cursor: not-allowed; }
   opacity: 0.45;
 }
 
+.message-bubble__research-answer {
+  display: grid;
+  gap: 0.4rem;
+  margin-top: 0.75rem;
+  min-width: min(20rem, 70vw);
+}
+
+.message-bubble__research-answer textarea {
+  width: 100%;
+  min-height: 4.5rem;
+  resize: vertical;
+  padding: 0.5rem 0.6rem;
+  border: 1px solid var(--parchment-deep);
+  border-radius: 0.35rem;
+  background: var(--parchment);
+  color: var(--ink);
+  font: inherit;
+}
+
+.message-bubble__research-answer button {
+  justify-self: start;
+  padding: 0.3rem 0.7rem;
+  border: 0;
+  border-radius: 0.3rem;
+  background: var(--accent);
+  color: var(--parchment);
+  cursor: pointer;
+  font: inherit;
+  font-size: 0.8rem;
+}
+
+.message-bubble__research-answer button:disabled {
+  cursor: default;
+  opacity: 0.5;
+}
+
+.message-bubble__research-answer-status {
+  display: block;
+  margin-top: 0.5rem;
+  font-size: 0.78rem;
+  color: var(--ink-soft);
+}
+
 .reply-speech,
 .reader-speech {
   display: flex;

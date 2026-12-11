@@ -1589,6 +1589,36 @@ class ExpressionFacade:
                 await store.release_claim(target, event.id)
                 await store.close_research_question(target)
 
+    async def answer_research_question(
+        self,
+        attempt_id: str,
+        answer: str,
+        request_id: str,
+        research: ResearchService,
+    ) -> bool:
+        store = self._interaction_store
+        if store is None:
+            return False
+        async with research.question_sync_lock, store.db.transaction(write=True):
+            attempt = await store.get(attempt_id)
+            if (
+                attempt is None
+                or attempt.kind is not InteractionKind.RESEARCH_QUESTION
+            ):
+                return False
+            claimed = await store.claim_reply(
+                request_id, attempt_id, reply_at=time.time(),
+            )
+            if claimed is None or claimed.id != attempt_id:
+                return False
+            if claimed.status is InteractionStatus.ANSWERED:
+                return True
+            if await research.accept_chat_answer(attempt_id, answer):
+                return await store.finish_answer(attempt_id, request_id)
+            await store.release_claim(attempt_id, request_id)
+            await store.close_research_question(attempt_id)
+            return False
+
     async def pending_questions(
         self, *, blocking_only: bool = False,
     ) -> list[InteractionAttempt]:

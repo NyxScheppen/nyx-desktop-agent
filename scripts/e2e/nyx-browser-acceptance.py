@@ -14,6 +14,7 @@ from datetime import UTC, datetime, timedelta
 from io import BytesIO
 from pathlib import Path
 from unittest.mock import patch
+from uuid import uuid4
 
 import httpx
 from ebooklib import epub
@@ -624,6 +625,122 @@ async def late_question_reply(desktop: Page, mobile: Page, app) -> None:
     print("PASS: only questions show the reply action, including expired questions")
 
 
+async def research_question_answer(desktop: Page, mobile: Page, app) -> None:
+    now = time.time()
+    run_id = f"browser-research-answer-{uuid4()}"
+    initial_question = "查《浏览器答复验收》的设定依据"
+    waiting_question = "《浏览器答复验收》的设定里，作者确认了哪项细节？"
+    await app.research.store.save("research_run", {
+        "id": run_id,
+        "origin": "desire",
+        "correlation_id": run_id,
+        "status": "waiting_user",
+        "created_at": now,
+        "question": initial_question,
+        "chat_attempt_id": None,
+        "activity": {
+            "id": run_id,
+            "type": ActivityType.FREE_EXPLORATION.value,
+            "schedule_block_id": "browser",
+            "status": ActivityStatus.PAUSED.value,
+            "progress": {
+                "intent": initial_question,
+                "description": initial_question,
+                "research_scope": {"interest": "作品设定", "topic": "验收"},
+                "exploration": {
+                    "autonomous": True,
+                    "initial_question": initial_question,
+                    "question": initial_question,
+                    "waiting_question": waiting_question,
+                    "waiting_source": "浏览器答复验收",
+                    "actions": [{
+                        "name": "ask_user", "text": waiting_question,
+                        "status": "waiting", "ok": False,
+                    }],
+                    "state": "waiting_user",
+                    "unresolved_questions": [initial_question],
+                },
+            },
+            "started_at": now,
+            "ended_at": None,
+        },
+        "skill_snapshot_raw": {},
+        "result": None,
+        "cancel_requested": False,
+        "settled": False,
+    })
+    await app.expression.sync_research_questions(app.research)
+    assert await app.research.store.get("research_run", run_id) is not None
+    user_event_ids = {
+        event.id
+        for event in await app.bus.list_events(event_type=EventType.USER_MESSAGE)
+    }
+    answer = "作者确认她当时选择留下来守灯塔。"
+    answer_label = policy(
+        "frontend", "copy.MessageBubble.research_answer_label", str,
+    )
+    submit_label = policy(
+        "frontend", "copy.MessageBubble.research_answer_submit", str,
+    )
+    mobile_chat = policy("frontend", "copy.Mobile.chat", str)
+    for page in (desktop, mobile):
+        await page.reload(wait_until="commit")
+        if page is mobile:
+            await open_mobile_view(page, mobile_chat)
+        else:
+            await page.get_by_role("button", name="聊天", exact=True).click()
+        bubble = page.locator(".message-bubble--ask").filter(
+            has_text=waiting_question,
+        )
+        await bubble.get_by_label(answer_label).wait_for()
+        assert await bubble.get_by_role(
+            "button",
+            name=policy("frontend", "copy.MessageBubble.reply_to_question", str),
+        ).count() == 0
+    for page in (desktop, mobile):
+        if page is mobile:
+            await open_mobile_view(page, "研究与行为反思")
+        else:
+            await page.get_by_role("button", name="研究与行为反思", exact=True).click()
+        panel_body = page.locator(".panel-body")
+        await panel_body.wait_for()
+        assert await panel_body.locator("input, textarea").count() == 0
+        if page is mobile:
+            await open_mobile_view(page, mobile_chat)
+        else:
+            await page.get_by_role("button", name="聊天", exact=True).click()
+
+    desktop_bubble = desktop.locator(".message-bubble--ask").filter(
+        has_text=waiting_question,
+    )
+    await desktop_bubble.get_by_label(answer_label).fill(answer)
+    await desktop_bubble.get_by_role("button", name=submit_label).click()
+    await desktop_bubble.get_by_role("status").wait_for()
+    assert await desktop.locator(".message-bubble--user").filter(
+        has_text=answer,
+    ).count() == 0
+    assert {
+        event.id
+        for event in await app.bus.list_events(event_type=EventType.USER_MESSAGE)
+    } == user_event_ids
+    record = await app.research.store.get("research_run", run_id)
+    assert record is not None
+    actions = record["activity"]["progress"]["exploration"]["actions"]
+    assert [action["text"] for action in actions if action["name"] == "user_answer"] == [
+        answer,
+    ]
+
+    await mobile.reload(wait_until="commit")
+    await open_mobile_view(mobile, mobile_chat)
+    mobile_bubble = mobile.locator(".message-bubble--ask").filter(
+        has_text=waiting_question,
+    )
+    assert await mobile_bubble.locator(
+        ".message-bubble__research-answer textarea"
+    ).count() == 0
+    print("PASS: desktop/mobile research answers stay out of ordinary chat")
+
+
 async def personal_plans(desktop: Page, mobile: Page, app, model) -> None:
     mobile_chat = policy("frontend", "copy.Mobile.chat", str)
     async def mobile_view(name: str) -> None:
@@ -1089,6 +1206,7 @@ async def main() -> None:
                         await creative_works(desktop, app, client, model)
                         await chat_photos(desktop, mobile, desktop_branch)
                         await research_pagination(desktop, mobile, app, client)
+                        await research_question_answer(desktop, mobile, app)
                         await speech_playback(browser, url, client, directory)
                         await late_question_reply(desktop, mobile, app)
                     finally:

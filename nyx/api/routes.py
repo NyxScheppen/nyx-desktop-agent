@@ -221,6 +221,23 @@ class _ChatPayload(BaseModel):
         return value
 
 
+class _ResearchQuestionAnswerPayload(BaseModel):
+    answer: str = Field(
+        ...,
+        min_length=1,
+        max_length=policy("expression", "limits.ChatPayload_message_max_length", int),
+        strict=True,
+    )
+    request_id: UUID
+
+    @field_validator("answer")
+    @classmethod
+    def reject_blank_answer(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("answer must contain non-whitespace text")
+        return value
+
+
 class _SandboxVisibilityPayload(BaseModel):
     visible: bool = Field(strict=True)
 
@@ -1060,6 +1077,27 @@ def build_app(
                 for attempt in attempts
             ],
         }
+
+    @fast.post("/api/questions/{attempt_id}/answer")
+    async def api_answer_research_question(
+        attempt_id: str, payload: _ResearchQuestionAnswerPayload,
+    ) -> dict[str, str]:
+        if app.research is None:
+            raise HTTPException(
+                404, policy("api", "routes.copy.api_resume_research_text", str)
+            )
+        accepted = await app.expression.answer_research_question(
+            attempt_id,
+            payload.answer,
+            str(payload.request_id),
+            app.research,
+        )
+        if not accepted:
+            raise HTTPException(
+                409,
+                policy("api", "routes.copy.api_research_question_answer_text", str),
+            )
+        return {"attempt_id": attempt_id, "status": "answered"}
 
     @fast.post("/api/questions/{attempt_id}/pause")
     async def api_pause_question(attempt_id: str) -> dict[str, Any]:

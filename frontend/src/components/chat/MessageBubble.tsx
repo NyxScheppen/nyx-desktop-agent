@@ -1,6 +1,6 @@
 import { formatPolicyText } from "../../lib/policy";
 import frontendPolicy from "../../../../nyx/settings/frontend.json";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import ChatPhotoImage, { PhotoDialog } from "./ChatPhotoImage";
 import { useTypewriter } from "../../hooks/useTypewriter";
 import { canReplyToQuestion, useChatStore, type ChatMessage } from "../../stores/chatStore";
@@ -35,6 +35,11 @@ export default function MessageBubble({ message, ready, onTyped, onOpenBook, rea
   const playOnThisMount = useRef(!seen);
   const typewrite = isNyxText && !preloaded && playOnThisMount.current;
   const [started, setStarted] = useState(false);
+  const [researchAnswer, setResearchAnswer] = useState("");
+  const [researchAnswerBusy, setResearchAnswerBusy] = useState(false);
+  const [researchAnswerError, setResearchAnswerError] = useState("");
+  const [researchAnswerSent, setResearchAnswerSent] = useState(false);
+  const researchAnswerRequestId = useRef<string | null>(null);
   // 迟到的前置消息可以改变队列顺序，已开始的动画继续播完。
   const canType = ready || started;
   const { displayed, done } = useTypewriter(typewrite ? content : "", frontendPolicy.timers.typewriter_ms, canType);
@@ -42,6 +47,7 @@ export default function MessageBubble({ message, ready, onTyped, onOpenBook, rea
   // 等待期（ready=false）不显示光标：光标只在逐字进行时闪
   const showCursor = typewrite && canType && !done;
   const selectQuestion = useChatStore((s) => s.selectQuestion);
+  const answerResearchQuestion = useChatStore((s) => s.answerResearchQuestion);
   const pauseQuestion = useChatStore((s) => s.pauseQuestion);
   const resumeQuestion = useChatStore((s) => s.resumeQuestion);
   const annotationStatus = useChatStore((s) => message.annotation
@@ -54,6 +60,30 @@ export default function MessageBubble({ message, ready, onTyped, onOpenBook, rea
   const isQuestion = isWaitingInteraction && !message.researchQuestion &&
     (kind === "ask" || kind === "reading_question");
   const isTimedInteraction = isWaitingInteraction && message.expires_at !== undefined;
+  const submitResearchAnswer = (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (!message.attempt_id || !researchAnswer.trim() || researchAnswerBusy) return;
+    const requestId = researchAnswerRequestId.current ?? crypto.randomUUID();
+    researchAnswerRequestId.current = requestId;
+    setResearchAnswerBusy(true);
+    setResearchAnswerError("");
+    void answerResearchQuestion(message.attempt_id, researchAnswer, requestId)
+      .then((accepted) => {
+        if (!accepted) {
+          setResearchAnswerError(
+            frontendPolicy.copy.MessageBubble.research_answer_retry,
+          );
+          return;
+        }
+        setResearchAnswer("");
+        setResearchAnswerSent(true);
+        researchAnswerRequestId.current = null;
+      })
+      .catch((reason: unknown) => {
+        setResearchAnswerError(reason instanceof Error ? reason.message : String(reason));
+      })
+      .finally(() => setResearchAnswerBusy(false));
+  };
 
   useEffect(() => {
     if (!isTimedInteraction || message.paused_at !== null && message.paused_at !== undefined) return;
@@ -132,7 +162,7 @@ export default function MessageBubble({ message, ready, onTyped, onOpenBook, rea
           {message.paused_at !== null && message.paused_at !== undefined && frontendPolicy.copy.MessageBubble.text_5}
         </span>
       )}
-      {!readOnly && !branch && ready && (!typewrite || done)
+      {!readOnly && !branch && !message.researchQuestion && ready && (!typewrite || done)
         && canReplyToQuestion(message, now + serverTimeOffset) && (
           <button type="button" className="message-bubble__question-action" onClick={(event) => {
             event.stopPropagation();
@@ -141,6 +171,30 @@ export default function MessageBubble({ message, ready, onTyped, onOpenBook, rea
             {frontendPolicy.copy.MessageBubble.reply_to_question}
           </button>
         )}
+      {!readOnly && !branch && ready && (!typewrite || done)
+        && message.researchQuestion && isWaitingInteraction && message.attempt_id && (
+          <form className="message-bubble__research-answer" onSubmit={submitResearchAnswer}>
+            <textarea
+              aria-label={frontendPolicy.copy.MessageBubble.research_answer_label}
+              placeholder={frontendPolicy.copy.MessageBubble.research_answer_placeholder}
+              value={researchAnswer}
+              onChange={(event) => setResearchAnswer(event.target.value)}
+              required
+              disabled={researchAnswerBusy}
+            />
+            {researchAnswerError && <p role="alert">{researchAnswerError}</p>}
+            <button type="submit" disabled={researchAnswerBusy || !researchAnswer.trim()}>
+              {researchAnswerBusy
+                ? frontendPolicy.copy.MessageBubble.research_answer_submitting
+                : frontendPolicy.copy.MessageBubble.research_answer_submit}
+            </button>
+          </form>
+        )}
+      {message.researchQuestion && researchAnswerSent && (
+        <small className="message-bubble__research-answer-status" role="status">
+          {frontendPolicy.copy.MessageBubble.research_answer_submitted}
+        </small>
+      )}
       {isQuestion && message.attempt_id !== undefined && (
         <button
           type="button"

@@ -24,7 +24,6 @@ export function ResearchTrace({ run, showQuestion = true }: {
   run: ResearchRun;
   showQuestion?: boolean;
 }) {
-  const [answer, setAnswer] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const checkpoint = run.activity.progress.exploration;
@@ -46,17 +45,13 @@ export function ResearchTrace({ run, showQuestion = true }: {
     </li>)}</ol>
     <details><summary>{behaviorPolicy.copy.BehaviorPanel.summary_2}</summary><pre style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere", maxHeight: "28rem", overflow: "auto" }}>{raw(checkpoint.actions)}</pre></details>
     {run.status === "waiting_user" && <p>{checkpoint.waiting_question}</p>}
-    {(["paused", "uncertain", "waiting_user"].includes(run.status)) &&
-      <form onSubmit={(event) => {
-        event.preventDefault(); setBusy(true); setError("");
-        void resumeResearch(run.id, answer).then(() => useBehaviorStore.getState().refresh())
+    {["paused", "uncertain"].includes(run.status) &&
+      <button disabled={busy} type="button" onClick={() => {
+        setBusy(true); setError("");
+        void resumeResearch(run.id).then(() => useBehaviorStore.getState().refresh())
           .catch((reason: unknown) => setError(reason instanceof Error ? reason.message : String(reason)))
           .finally(() => setBusy(false));
-      }}>
-        {run.status === "waiting_user" && <input aria-label={behaviorPolicy.copy.BehaviorPanel.aria_label} className="panel-input"
-          value={answer} onChange={(event) => setAnswer(event.target.value)} required />}
-        <button disabled={busy} type="submit">{busy ? behaviorPolicy.copy.BehaviorPanel.text_3 : behaviorPolicy.copy.BehaviorPanel.text_4}</button>
-      </form>}
+      }}>{busy ? behaviorPolicy.copy.BehaviorPanel.text_3 : behaviorPolicy.copy.BehaviorPanel.text_4}</button>}
     {!["completed", "failed", "cancelled"].includes(run.status) && <button disabled={busy}
       type="button" onClick={() => {
         setBusy(true); setError("");

@@ -273,11 +273,29 @@ async def main() -> None:
             assert set(pending_by_attempt) == set(attempts.values())
             assert pending_by_attempt[attempts[first]]["text"] == first_text
             assert pending_by_attempt[attempts[second]]["text"] == second_text
-            reply = await client.post(
-                "/api/chat",
-                json={"message": "第一段在第一章。", "reply_to": attempts[first]},
+            user_events_before = await app.bus.list_events(
+                event_type=EventType.USER_MESSAGE
             )
-            assert reply.status_code == 200, reply.text
+            first_request_id = str(uuid4())
+            reply = await client.post(
+                f"/api/questions/{attempts[first]}/answer",
+                json={
+                    "answer": "第一段在第一章。",
+                    "request_id": first_request_id,
+                },
+            )
+            assert reply.status_code == 200 and reply.json()["status"] == "answered"
+            retry = await client.post(
+                f"/api/questions/{attempts[first]}/answer",
+                json={
+                    "answer": "第一段在第一章。",
+                    "request_id": first_request_id,
+                },
+            )
+            assert retry.status_code == 200 and retry.json()["status"] == "answered"
+            assert await app.bus.list_events(
+                event_type=EventType.USER_MESSAGE
+            ) == user_events_before
             async with asyncio.timeout(10):
                 while True:
                     first_row = await research.store.get("research_run", first)
@@ -314,11 +332,18 @@ async def main() -> None:
                 if action["name"] == "user_answer"
             ] == ["第一段在第一章。"]
             assert not any(action["name"] == "user_answer" for action in second_actions)
+            second_request_id = str(uuid4())
             reply = await client.post(
-                "/api/chat",
-                json={"message": "第二段在第二章。", "reply_to": attempts[second]},
+                f"/api/questions/{attempts[second]}/answer",
+                json={
+                    "answer": "第二段在第二章。",
+                    "request_id": second_request_id,
+                },
             )
-            assert reply.status_code == 200, reply.text
+            assert reply.status_code == 200 and reply.json()["status"] == "answered"
+            assert await app.bus.list_events(
+                event_type=EventType.USER_MESSAGE
+            ) == user_events_before
             async with asyncio.timeout(10):
                 while await app.expression.pending_questions():
                     await asyncio.sleep(0.01)

@@ -79,18 +79,35 @@ class Model:
         if "兜底" in question:
             data = json.loads(messages[-1].content)
             assert data["knowledge_memory"] == {"facts": [], "chunks": []}
-            if "改写" in question:
-                assert any(
-                    item.get("answer") == "这一段还没写到。"
-                    for item in data["previous_clarifications"]
-                )
-                return {"decision": "prune", "reason": "作者已说明这一段还没写到"}
+            answered = [
+                item
+                for item in data["previous_clarifications"]
+                if item.get("topic") == question
+                and item.get("answer") == "这一段还没写到。"
+            ]
+            if answered:
+                assert answered[0].get("question")
+                return {
+                    "decision": "prune",
+                    "reason": "作者已说明这一段还没写到",
+                }
+            if "另一个" in question:
+                return {
+                    "decision": "ask_user",
+                    "reason": "该具体缺口尚无澄清",
+                    "question": "这本书里另一个具体问题的出处在哪一章？",
+                }
             return {"decision": "aligned", "reason": "与作品相关"}
         return {
             "decision": "ask_user", "reason": "缺少正文",
             "question": (
-                "能告诉我第二段的出处吗？" if "第二段" in question
-                else "可以给我《验收小说》的出处吗？"
+                "能告诉我第二段的出处吗？"
+                if "第二段" in question
+                else (
+                    "能告诉我第一段的出处吗？"
+                    if "第一段" in question
+                    else "可以给我《验收小说》的出处吗？"
+                )
             ),
         }
 
@@ -195,6 +212,7 @@ async def main() -> None:
         with patch("nyx.research.service._chat_question_text", return_value=legacy):
             first = await start("查《验收小说》的第一段")
             await app.expression.sync_research_questions(research)
+        same_first = await start("查《验收小说》的第一段")
         second = await start("查《验收小说》的第二段")
         await app.expression.sync_research_questions(research)
         await app.expression.sync_research_questions(research)
@@ -203,34 +221,117 @@ async def main() -> None:
         ) as client:
             response = await client.get("/api/events/log", params={"event_type": "ask"})
             events = response.json()
-            assert len(events) == 1 and events[0]["type"] == EventType.ASK, events
-            assert events[0]["content"]["research_run_id"] == first
-            raw = await app.bus.get_event(events[0]["id"])
+            assert len(events) == 3 and all(
+                event["type"] == EventType.ASK for event in events
+            ), events
+            legacy_event = None
+            events_by_attempt = {}
+            for event in events:
+                raw_event = await app.bus.get_event(event["id"])
+                assert raw_event is not None
+                if raw_event.content["content"] == legacy:
+                    legacy_event = event
+                    continue
+                events_by_attempt[event["content"]["attempt_id"]] = event
+            assert legacy_event is not None
+            events_by_run = {
+                event["content"]["research_run_id"]: event
+                for event in events_by_attempt.values()
+            }
+            assert set(events_by_run) == {first, second}
+            assert len(events_by_attempt) == 2
+            first_event = events_by_run[first]
+            second_event = events_by_run[second]
+            raw = await app.bus.get_event(legacy_event["id"])
             assert raw is not None and raw.content["content"] == legacy
-            text = events[0]["content"]["content"]
-            assert "《验收小说》的第一段" in text and "《验收小说》的第二段" in text
-            assert "能告诉我第二段的出处吗？" in text
+            first_text = first_event["content"]["content"]
+            second_text = second_event["content"]["content"]
+            assert "《验收小说》的第一段" in first_text
+            assert "能告诉我第一段的出处吗？" in first_text
+            assert "《验收小说》的第二段" in second_text
+            assert "能告诉我第二段的出处吗？" in second_text
+            attempts = {
+                run_id: event["content"]["attempt_id"]
+                for run_id, event in events_by_run.items()
+            }
+            assert attempts[first] != attempts[second]
+            assert (
+                legacy_event["content"]["attempt_id"] == attempts[first]
+            )
+            same_first_row = await research.store.get("research_run", same_first)
+            assert same_first_row
+            assert same_first_row.get("chat_attempt_id") == attempts[first]
             await outbox.scan()
             assert await outbox.claim() is None, "The question belongs to main chat"
-            attempt = events[0]["content"]["attempt_id"]
             pending = (await client.get("/api/questions/pending")).json()["questions"]
-            assert len(pending) == 1 and "expires_at" not in pending[0]
-            assert pending[0]["attempt_id"] == attempt and pending[0]["text"] == text
-            for _ in range(2):
-                reply = await client.post(
-                    "/api/chat",
-                    json={"message": "出处在第一章。", "reply_to": attempt},
-                )
-                assert reply.status_code == 200, reply.text
+            assert len(pending) == 2 and all(
+                "expires_at" not in item for item in pending
+            )
+            pending_by_attempt = {
+                item["attempt_id"]: item for item in pending
+            }
+            assert set(pending_by_attempt) == set(attempts.values())
+            assert pending_by_attempt[attempts[first]]["text"] == first_text
+            assert pending_by_attempt[attempts[second]]["text"] == second_text
+            reply = await client.post(
+                "/api/chat",
+                json={"message": "第一段在第一章。", "reply_to": attempts[first]},
+            )
+            assert reply.status_code == 200, reply.text
+            async with asyncio.timeout(10):
+                while True:
+                    first_row = await research.store.get("research_run", first)
+                    same_first_row = await research.store.get(
+                        "research_run", same_first
+                    )
+                    second_row = await research.store.get("research_run", second)
+                    if first_row and same_first_row and second_row and (
+                        first_row["status"] == "paused"
+                        and same_first_row["status"] == "paused"
+                        and second_row["status"] == "waiting_user"
+                    ):
+                        break
+                    await asyncio.sleep(0.01)
+            first_row = await research.store.get("research_run", first)
+            same_first_row = await research.store.get("research_run", same_first)
+            second_row = await research.store.get("research_run", second)
+            assert first_row and same_first_row and second_row
+            first_actions = first_row["activity"]["progress"]["exploration"][
+                "actions"
+            ]
+            same_first_actions = same_first_row["activity"]["progress"][
+                "exploration"
+            ]["actions"]
+            second_actions = second_row["activity"]["progress"]["exploration"][
+                "actions"
+            ]
+            assert [
+                action["text"] for action in first_actions
+                if action["name"] == "user_answer"
+            ] == ["第一段在第一章。"]
+            assert [
+                action["text"] for action in same_first_actions
+                if action["name"] == "user_answer"
+            ] == ["第一段在第一章。"]
+            assert not any(action["name"] == "user_answer" for action in second_actions)
+            reply = await client.post(
+                "/api/chat",
+                json={"message": "第二段在第二章。", "reply_to": attempts[second]},
+            )
+            assert reply.status_code == 200, reply.text
             async with asyncio.timeout(10):
                 while await app.expression.pending_questions():
                     await asyncio.sleep(0.01)
-            for key in (first, second):
+            for key, expected_answer in (
+                (first, "第一段在第一章。"),
+                (same_first, "第一段在第一章。"),
+                (second, "第二段在第二章。"),
+            ):
                 row = await research.store.get("research_run", key)
                 assert row is not None and row["status"] == "paused"
                 actions = row["activity"]["progress"]["exploration"]["actions"]
                 assert [x["text"] for x in actions if x["name"] == "user_answer"] == [
-                    "出处在第一章。"
+                    expected_answer
                 ]
                 async with asyncio.timeout(10):
                     while True:
@@ -242,7 +343,10 @@ async def main() -> None:
                         ):
                             break
                         await asyncio.sleep(0.01)
-            print("PASS one chat question per source; the reply resumes both runs")
+            print(
+                "PASS identical evidence requests share replies; "
+                "distinct gaps stay separate"
+            )
 
         def short_scope(system: str, key: str, expected: Any) -> Any:
             if (system, key) == ("research", "engine.scope_attempt_seconds"):
@@ -293,15 +397,24 @@ async def main() -> None:
                     if row and row["status"] == "paused":
                         break
                     await asyncio.sleep(0.01)
-            duplicate = await start("改写兜底查《待完稿验收小说》的原文")
+            duplicate = await start("兜底查《待完稿验收小说》的原文")
             duplicate_row = await research.store.get("research_run", duplicate)
             assert duplicate_row and duplicate_row["result"]["outcome"] == "pruned"
             assert "chat_attempt_id" not in duplicate_row
+            unrelated = await start(
+                "兜底查《待完稿验收小说》的另一个问题"
+            )
+            unrelated_row = await research.store.get("research_run", unrelated)
+            assert unrelated_row and unrelated_row["status"] == "waiting_user"
+            assert "chat_attempt_id" in unrelated_row
             await app.activity.resume_pending_research(time.time())
             async with asyncio.timeout(10):
                 while True:
                     row = await research.store.get("research_run", missing)
-                    if row and row.get("settled") and not await app.activity.get_current():
+                    if (
+                        row and row.get("settled")
+                        and not await app.activity.get_current()
+                    ):
                         break
                     await asyncio.sleep(0.01)
             print("PASS automatic memory lookup, chat fallback and prior author answer")

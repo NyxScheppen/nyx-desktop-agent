@@ -1232,6 +1232,7 @@ class ExpressionFacade:
         topic: Topic | None = None,
         enhanced: bool = False,
         plan_nudge: PlanNudge | None = None,
+        updated_research_question: tuple[str, str] | None = None,
     ) -> None:
         """Commit one interaction attempt and all durable events atomically."""
         requires_initiative = scheduled is None or scheduled.origin == "autonomous"
@@ -1296,6 +1297,12 @@ class ExpressionFacade:
                     events[0].timestamp = now
                 if attempt is not None:
                     await self._interaction_store.create(attempt)
+                if updated_research_question is not None and not (
+                    await self._interaction_store.update_research_question_text(
+                        *updated_research_question
+                    )
+                ):
+                    return
                 if answered_attempt is not None and not (
                     await self._interaction_store.finish_answer(
                         answered_attempt.id,
@@ -1526,7 +1533,26 @@ class ExpressionFacade:
                 ):
                     await store.close_research_question(attempt.id)
             for attempt_id, (text, run_id) in questions.items():
-                if await store.get(attempt_id) is not None:
+                existing = await store.get(attempt_id)
+                if existing is not None:
+                    if (
+                        existing.kind is InteractionKind.RESEARCH_QUESTION
+                        and existing.status is InteractionStatus.WAITING
+                        and existing.text != text
+                    ):
+                        event = _ask_event(
+                            text,
+                            attempt_id,
+                            existing.correlation_id,
+                            existing.kind,
+                            None,
+                        )
+                        event.content["research_run_id"] = run_id
+                        await self._commit_attempt_events(
+                            None,
+                            [event],
+                            updated_research_question=(attempt_id, text),
+                        )
                     continue
                 now = time.time()
                 attempt = InteractionAttempt(

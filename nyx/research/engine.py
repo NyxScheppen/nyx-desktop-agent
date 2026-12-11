@@ -428,10 +428,12 @@ class ResearchEngine:
                         item
                         for item in checkpoint.get("previous_clarifications", [])
                         if item["topic_key"] == topic_key
+                        and question_key(item.get("question", ""))
+                        == question_key(question)
                     ),
                     None,
                 )
-                if (previous and "answer" in previous) or any(
+                if any(
                     item.get("name") == "user_answer"
                     and question_key(item.get("question", "")) == question_key(question)
                     for item in checkpoint["actions"]
@@ -442,6 +444,25 @@ class ResearchEngine:
                     checkpoint["stop_reason"] = policy(
                         "research", "engine.copy.clarification_answered", str
                     )
+                    return await saved()
+                if previous and "answer" in previous:
+                    answer = previous["answer"]
+                    checkpoint["actions"].append(
+                        {
+                            "name": "user_answer",
+                            "text": answer,
+                            "question": question,
+                            "status": "success",
+                            "ok": True,
+                        }
+                    )
+                    checkpoint["question"] += (
+                        policy("research", "service.copy.resume_text_3", str)
+                        + answer
+                    )
+                    checkpoint["unresolved_questions"] = [
+                        checkpoint["question"]
+                    ]
                     return await saved()
                 if previous:
                     question = previous["question"]

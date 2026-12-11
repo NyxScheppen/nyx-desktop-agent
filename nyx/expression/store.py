@@ -366,6 +366,24 @@ class ExpressionInteractionStore:
             if should_commit:
                 await self._db.conn.commit()
 
+    async def update_research_question_text(
+        self, attempt_id: str, text: str,
+    ) -> bool:
+        async with self._operation() as should_commit:
+            cursor = await self._db.conn.execute(
+                "UPDATE expression_interaction_attempt SET text=? "
+                "WHERE id=? AND kind=? AND status=?",
+                (
+                    text,
+                    attempt_id,
+                    InteractionKind.RESEARCH_QUESTION.value,
+                    InteractionStatus.WAITING.value,
+                ),
+            )
+            if should_commit:
+                await self._db.conn.commit()
+        return cursor.rowcount == 1
+
     async def has_open_initiative(self) -> bool:
         async with self._operation():
             cursor = await self._db.conn.execute(

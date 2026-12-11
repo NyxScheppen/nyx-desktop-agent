@@ -112,14 +112,9 @@ class ResearchService:
             "research_run", policy("research", "service.history_limit", int)
         )
         scope: dict[str, Any] = activity.progress.get("research_scope") or {}
-        parent = activity.progress.get("parent_long_term_id")
         question = activity.progress["exploration"].get(
             "initial_question"
         ) or scope.get("topic", activity.progress.get("intent", ""))
-        title_pattern = policy(
-            "research", "service.question_source_pattern", re.Pattern[str]
-        )
-        titles = {question_key(title) for title in title_pattern.findall(question)}
         limit = policy(
             "research", "service.parameters.run_previous_research_chars_or_items", int
         )
@@ -129,13 +124,7 @@ class ResearchService:
             if record["id"] == run_id or record["origin"] != "desire":
                 continue
             previous = record["activity"]["progress"]
-            if not (
-                (parent and previous.get("parent_long_term_id") == parent)
-                or question_key(record["question"]) == question_key(question)
-                or titles.intersection(
-                    map(question_key, title_pattern.findall(record["question"]))
-                )
-            ):
+            if question_key(record["question"]) != question_key(question):
                 continue
             checkpoint = previous.get("exploration", {})
             for item in reversed(checkpoint.get("actions", [])):
@@ -163,9 +152,10 @@ class ResearchService:
         return history[:limit]
 
     async def chat_questions(self) -> dict[str, tuple[str, str]]:
-        """Bind waiting research to the first pending question for its source."""
+        """Share a chat prompt only for the same source and evidence request."""
         groups: dict[str, list[dict[str, Any]]] = {}
-        by_source: dict[str, str] = {}
+        by_gap: dict[tuple[str, str], str] = {}
+        used_attempt_ids: set[str] = set()
         title_pattern = policy(
             "research", "service.question_source_pattern", re.Pattern[str],
         )
@@ -186,11 +176,23 @@ class ResearchService:
                 )
                 if titles:
                     source = titles[0]
-                key = question_key(source) or question_key(record["question"])
-                attempt_id = (
-                    by_source.get(key) or record.get("chat_attempt_id") or str(uuid4())
+                key = (
+                    question_key(source) or question_key(record["question"]),
+                    question_key(question),
                 )
-                by_source[key] = attempt_id
+                attempt_id = by_gap.get(key)
+                if attempt_id is None:
+                    existing_attempt_id = record.get("chat_attempt_id")
+                    attempt_id = (
+                        existing_attempt_id
+                        if (
+                            isinstance(existing_attempt_id, str)
+                            and existing_attempt_id not in used_attempt_ids
+                        )
+                        else str(uuid4())
+                    )
+                    by_gap[key] = attempt_id
+                    used_attempt_ids.add(attempt_id)
                 groups.setdefault(attempt_id, []).append(record)
                 if record.get("chat_attempt_id") != attempt_id:
                     record["chat_attempt_id"] = attempt_id

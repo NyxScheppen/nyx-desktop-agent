@@ -27,7 +27,7 @@ def goal_met(goal: dict[str, Any] | None, result: dict[str, Any]) -> bool:
     if goal is None:
         return True
     if result.get("type") == "free_exploration":
-        return result.get("outcome") == "won"
+        return result.get("outcome") in {"won", "resolved_by_user"}
     action = goal.get("action")
     if action == "read":
         return bool(result.get("completed"))

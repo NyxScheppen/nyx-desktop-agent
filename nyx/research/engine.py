@@ -143,6 +143,14 @@ class ResearchEngine:
         checkpoint["_clock"] = time.monotonic()
         try:
             remaining = self._max_seconds - float(checkpoint["elapsed_seconds"])
+            if checkpoint.get("resolved_by_user") or any(
+                action.get("name") == "user_answer" and "assessment" not in action
+                for action in checkpoint["actions"]
+            ):
+                remaining = max(
+                    remaining,
+                    policy("research", "engine.user_answer_grace_seconds", float),
+                )
             if remaining <= 0:
                 raise TimeoutError(policy("research", "engine.copy.run_text", str))
             self._deadline = time.monotonic() + remaining
@@ -274,6 +282,11 @@ class ResearchEngine:
         def route(_state: ResearchState) -> str:
             if checkpoint["state"] == "waiting_user":
                 return "wait_user"
+            if any(
+                action.get("name") == "user_answer" and "assessment" not in action
+                for action in checkpoint["actions"]
+            ):
+                return "assess_user_answer"
             if checkpoint["state"] == "sinking":
                 return "settle"
             if checkpoint["state"] == "summarizing":
@@ -288,6 +301,7 @@ class ResearchEngine:
             if (
                 checkpoint["steps"] >= self._max_steps
                 or checkpoint["tokens"] >= self._max_tokens
+                or checkpoint["elapsed_seconds"] >= self._max_seconds
             ):
                 checkpoint["stop_reason"] = policy(
                     "research", "engine.copy.route_text", str
@@ -297,6 +311,55 @@ class ResearchEngine:
             if checkpoint.get("scope") and not checkpoint.get("scope_checked"):
                 return "scope_check"
             return "decide"
+
+        async def assess_user_answer(_state: ResearchState) -> ResearchState:
+            answer = next(
+                action for action in checkpoint["actions"]
+                if action.get("name") == "user_answer" and "assessment" not in action
+            )
+            assessment = await self._ask(
+                activity,
+                checkpoint,
+                "user_answer_assessment",
+                policy("research", "engine.user_answer_instruction", str),
+                {
+                    "research_question": checkpoint["initial_question"],
+                    "question": answer.get("question", checkpoint["initial_question"]),
+                    "answer": answer["text"],
+                },
+            )
+            if (
+                not isinstance(assessment.get("resolved"), bool)
+                or not isinstance(assessment.get("reason"), str)
+                or not assessment["reason"].strip()
+                or not isinstance(assessment.get("summary"), str)
+                or not assessment["summary"].strip()
+            ):
+                raise ValueError(
+                    policy("research", "engine.copy.user_answer_invalid", str)
+                )
+            answer["assessment"] = assessment
+            if assessment["resolved"]:
+                checkpoint.update(
+                    resolved_by_user=True,
+                    state="sinking",
+                    next_action=None,
+                    summary_done=True,
+                    failure_reason="",
+                    stop_reason=policy(
+                        "research", "engine.copy.user_answer_resolved", str
+                    ),
+                    unresolved_questions=[],
+                    judged={
+                        "summary": assessment["summary"],
+                        "core_discovery": "",
+                        "knowledge": checkpoint["knowledge"],
+                        "report": [],
+                        "failure_reason": "",
+                        "unresolved_questions": [],
+                    },
+                )
+            return await saved()
 
         async def decide(_state: ResearchState) -> ResearchState:
             context = policy("research", "engine.context", dict[str, int])
@@ -439,10 +502,10 @@ class ResearchEngine:
                     for item in checkpoint["actions"]
                 ):
                     checkpoint.update(
-                        state="summarizing", next_action=None, pruned=True
+                        state="summarizing", next_action=None
                     )
                     checkpoint["stop_reason"] = policy(
-                        "research", "engine.copy.clarification_answered", str
+                        "research", "engine.copy.clarification_unresolved", str
                     )
                     return await saved()
                 if previous and "answer" in previous:
@@ -708,6 +771,9 @@ class ResearchEngine:
         graph.add_node("recall", observed("recall", recall))
         graph.add_node("scope_check", observed("scope_check", scope_check))
         graph.add_node("decide", observed("decide", decide))
+        graph.add_node(
+            "assess_user_answer", observed("assess_user_answer", assess_user_answer)
+        )
         for name in actions - {"finish", "ask_user"}:
             graph.add_node(name, observed(name, act))
             graph.add_conditional_edges(name, route)
@@ -728,6 +794,7 @@ class ResearchEngine:
             "recall",
             "scope_check",
             "decide",
+            "assess_user_answer",
             "invalid_action",
             "ask_user",
             "commit",
@@ -1654,12 +1721,19 @@ def _result_from_checkpoint(checkpoint: dict[str, Any]) -> dict[str, Any]:
     findings = cast(list[str], checkpoint["findings"])
     tool_calls = cast(list[dict[str, Any]], checkpoint["tool_calls"])
     core_discovery = str(judged.get("core_discovery") or "")
+    resolved_by_user = checkpoint.get("resolved_by_user") is True
+    if resolved_by_user:
+        outcome = "resolved_by_user"
+    elif core_discovery:
+        outcome = "won"
+    elif checkpoint.get("pruned"):
+        outcome = "pruned"
+    else:
+        outcome = "exhausted"
     return {
         "report": judged.get("report", []),
         "type": "free_exploration",
-        "outcome": "won" if core_discovery else (
-            "pruned" if checkpoint.get("pruned") else "exhausted"
-        ),
+        "outcome": outcome,
         "summary": str(judged.get("summary") or topic),
         "core_discovery": core_discovery,
         "knowledge": (
@@ -1680,7 +1754,7 @@ def _result_from_checkpoint(checkpoint: dict[str, Any]) -> dict[str, Any]:
         "actions": checkpoint["actions"],
         "question": checkpoint["initial_question"],
         "failure_reason": ""
-        if core_discovery
+        if core_discovery or resolved_by_user
         else (
             judged.get("failure_reason")
             or checkpoint["failure_reason"]

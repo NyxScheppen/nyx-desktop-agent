@@ -13,6 +13,7 @@ import httpx
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage
 
+from nyx.activity.lifecycle import goal_met
 from nyx.activity.store import ActivityStore
 from nyx.app_context import _App
 from nyx.config import Config
@@ -46,6 +47,13 @@ class Model:
         output_type, correlation = self.call.get()
         if output_type == "exploration_scope":
             data = await self.scope_decision(messages)
+        elif output_type == "exploration_user_answer_assessment":
+            answer = json.loads(messages[-1].content)["answer"]
+            data = {
+                "resolved": answer != "其实我也不太知道。",
+                "reason": "按完整答复判断是否回应缺口",
+                "summary": answer,
+            }
         elif output_type == "reflection":
             if correlation == REFLECTION_DURING_RESEARCH:
                 self.reflection_started.set()
@@ -88,8 +96,9 @@ class Model:
             if answered:
                 assert answered[0].get("question")
                 return {
-                    "decision": "prune",
-                    "reason": "作者已说明这一段还没写到",
+                    "decision": "ask_user",
+                    "reason": "复用作者对同一缺口的答复",
+                    "question": answered[0]["question"],
                 }
             if "另一个" in question:
                 return {
@@ -368,6 +377,17 @@ async def main() -> None:
                         ):
                             break
                         await asyncio.sleep(0.01)
+                assert row["result"]["outcome"] == "resolved_by_user"
+                assert row["result"]["unresolved_questions"] == []
+                assert row["result"]["core_discovery"] == ""
+                assert row["result"]["knowledge"] == []
+                assert goal_met({"action": "explore"}, row["result"])
+                assessment = next(
+                    action["assessment"]
+                    for action in row["activity"]["progress"]["exploration"]["actions"]
+                    if action["name"] == "user_answer"
+                )
+                assert assessment["resolved"] is True
             print(
                 "PASS identical evidence requests share replies; "
                 "distinct gaps stay separate"
@@ -424,7 +444,8 @@ async def main() -> None:
                     await asyncio.sleep(0.01)
             duplicate = await start("兜底查《待完稿验收小说》的原文")
             duplicate_row = await research.store.get("research_run", duplicate)
-            assert duplicate_row and duplicate_row["result"]["outcome"] == "pruned"
+            assert duplicate_row
+            assert duplicate_row["result"]["outcome"] == "resolved_by_user"
             assert "chat_attempt_id" not in duplicate_row
             unrelated = await start(
                 "兜底查《待完稿验收小说》的另一个问题"
@@ -442,7 +463,52 @@ async def main() -> None:
                     ):
                         break
                     await asyncio.sleep(0.01)
+            assert row["result"]["outcome"] == "resolved_by_user"
             print("PASS automatic memory lookup, chat fallback and prior author answer")
+
+            for answer, expected, exhausted in (
+                ("其实我也不太知道。", "exhausted", False),
+                ("我不知道具体页码，但第一段在第一章。", "resolved_by_user", False),
+                ("其实我也不太知道。", "exhausted", True),
+                ("我不知道具体页码，但第一段在第一章。", "resolved_by_user", True),
+            ):
+                run_id = await start(f"查《答复判断小说{expected}{exhausted}》的第一段")
+                row = await research.store.get("research_run", run_id)
+                assert row and row["status"] == "waiting_user"
+                if exhausted:
+                    row["activity"]["progress"]["exploration"].update(
+                        elapsed_seconds=policy(
+                            "research", "engine._MAX_SECONDS", float
+                        ),
+                        steps=policy("research", "engine._MAX_STEPS", int),
+                        tokens=policy("research", "engine._MAX_TOKENS", int),
+                    )
+                    await research.store.save("research_run", row)
+                response = await client.post(
+                    f"/api/questions/{row['chat_attempt_id']}/answer",
+                    json={"answer": answer, "request_id": str(uuid4())},
+                )
+                assert response.status_code == 200
+                async with asyncio.timeout(10):
+                    while True:
+                        await app.activity.resume_pending_research(time.time())
+                        row = await research.store.get("research_run", run_id)
+                        if (
+                            row and row.get("settled")
+                            and not await app.activity.get_current()
+                        ):
+                            break
+                        await asyncio.sleep(0.01)
+                assert row["result"]["outcome"] == expected
+                assert row["result"]["core_discovery"] == ""
+                assert row["result"]["knowledge"] == []
+                if expected == "exhausted":
+                    assert row["result"]["unresolved_questions"]
+                    assert not goal_met({"action": "explore"}, row["result"])
+            print(
+                "PASS unknown stays unresolved; concrete answer resolves research "
+                "even after the search budget is exhausted"
+            )
 
         blocker = asyncio.create_task(research.llm.complete(
             [], module="behavior", output_type="reflection",

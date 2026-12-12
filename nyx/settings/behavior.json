@@ -64,6 +64,7 @@
         "exhausted": "未解决",
         "pruned": "偏题已剪除",
         "won": "已取得发现",
+        "resolved_by_user": "已解决（用户答复）",
         "cancel_requested": "正在取消"
       },
       "NODES": {
@@ -85,6 +86,7 @@
         "finish": "结束研究",
         "ask_user": "询问用户",
         "user_answer": "用户补充",
+        "assess_user_answer": "判断用户答复",
         "wait_user": "等待用户回答",
         "prune": "剪除偏题"
       }

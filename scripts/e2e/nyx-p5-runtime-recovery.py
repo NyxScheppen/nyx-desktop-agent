@@ -114,6 +114,85 @@ async def exercise_admission(db: Database) -> None:
     assert await count(db, delivery_count, another.id) == 1
 
 
+async def exercise_commit_timeout(db: Database) -> None:
+    bus = EventBus(db)
+    spec = next(spec for spec in ROUTE_SPECS if spec.tick_type is TickType.MUTTER_CHECK)
+    bus.subscribe(spec, AsyncMock())
+    config = SimpleNamespace(activity=SimpleNamespace(grid_minutes=5))
+    schedule = TickSchedule(
+        SimpleNamespace(bus=bus, config=config),
+        now=time(),
+        mutter_check_interval=1,
+        initiate_chat_interval=1,
+        reflect_check_interval=1,
+    )
+    old_timeout = db.operation_timeout
+    original_commit = db.conn.commit
+    db.operation_timeout = 0.1
+
+    async def count_event(event: Event) -> tuple[int, int]:
+        return (
+            await count(
+                db,
+                "SELECT COUNT(*) AS count FROM event_log WHERE id=?",
+                event.id,
+            ),
+            await count(
+                db,
+                "SELECT COUNT(*) AS count FROM event_delivery WHERE event_id=?",
+                event.id,
+            ),
+        )
+
+    async def waiter() -> None:
+        async with db.transaction(label="runtime-recovery-waiter") as conn:
+            await conn.execute("SELECT 1")
+
+    try:
+        event = mutter_event()
+        first_commit = True
+
+        async def timeout_before_commit() -> None:
+            nonlocal first_commit
+            if first_commit:
+                first_commit = False
+                await asyncio.sleep(0.2)
+            await original_commit()
+
+        db.conn.commit = timeout_before_commit
+        schedule.root_event_factory = lambda *_: event
+        publication = asyncio.create_task(
+            schedule._publish(TickType.MUTTER_CHECK)  # pyright: ignore[reportPrivateUsage]
+        )
+        while not db.lock.locked():
+            await asyncio.sleep(0)
+        queued = [asyncio.create_task(waiter()) for _ in range(20)]
+        await publication
+        results = await asyncio.gather(*queued, return_exceptions=True)
+        assert all(result is None for result in results)
+        assert await count_event(event) == (1, 1)
+        assert bus.persisted_count == 1
+
+        event_after_commit = mutter_event()
+        first_commit = True
+
+        async def timeout_after_commit() -> None:
+            nonlocal first_commit
+            await original_commit()
+            if first_commit:
+                first_commit = False
+                await asyncio.sleep(0.2)
+
+        db.conn.commit = timeout_after_commit
+        schedule.root_event_factory = lambda *_: event_after_commit
+        await schedule._publish(TickType.MUTTER_CHECK)  # pyright: ignore[reportPrivateUsage]
+        assert await count_event(event_after_commit) == (1, 1)
+        assert bus.persisted_count == 2
+    finally:
+        db.conn.commit = original_commit
+        db.operation_timeout = old_timeout
+
+
 async def exercise_hosted_exit() -> None:
     async def role_stops() -> None:
         return
@@ -150,10 +229,14 @@ async def main() -> None:
     db = await connect(":memory:")
     try:
         await exercise_admission(db)
+        await exercise_commit_timeout(db)
     finally:
         await db.close()
     await exercise_hosted_exit()
-    print("PASS runtime recovery: atomic rollback, same-ID retry, and hosted exit")
+    print(
+        "PASS runtime recovery: atomic retry, commit-timeout reconciliation, "
+        "and hosted exit"
+    )
 
 
 if __name__ == "__main__":

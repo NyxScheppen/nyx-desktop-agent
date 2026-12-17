@@ -10,7 +10,7 @@ from typing import Any, cast
 
 import aiosqlite
 
-from nyx.db import Database, DatabaseLockTimeout
+from nyx.db import Database, DatabaseLockTimeout, DatabaseOperationTimeout
 from nyx.enums import EventType, Source, TickType
 from nyx.events.routing import ROUTE_SPECS, RouteSpec, routes_for_event
 from nyx.policy import policy
@@ -591,16 +591,29 @@ class EventBus:
         return [_row_to_event(row) for row in rows]
 
     async def _admit(self, event: Event) -> tuple[bool, tuple[str, ...]]:
-        async with self._db.transaction(write=True):
-            # Waiting for the connection lock leaves the write budget intact.
-            # The transaction wrapper rolls back before this error reaches publish().
-            try:
-                async with asyncio.timeout(_ADMISSION_TIMEOUT_SECONDS):
-                    return await self._append(event)
-            except TimeoutError as error:
-                raise EventAdmissionWriteTimeout(
-                    policy("events", "bus.copy.admission_write_timeout", str)
-                ) from error
+        inserted = False
+        consumer_ids: tuple[str, ...] = ()
+        try:
+            async with self._db.transaction(write=True, label="event_admission"):
+                # Waiting for the connection lock leaves the write budget intact.
+                # The transaction wrapper rolls back before this error reaches
+                # publish().
+                try:
+                    async with asyncio.timeout(_ADMISSION_TIMEOUT_SECONDS):
+                        inserted, consumer_ids = await self._append(event)
+                except TimeoutError as error:
+                    raise EventAdmissionWriteTimeout(
+                        policy("events", "bus.copy.admission_write_timeout", str)
+                    ) from error
+        except DatabaseOperationTimeout as error:
+            if error.operation != "commit":
+                raise
+            if await self._durable_event_matches(event):
+                return inserted, consumer_ids
+            raise EventAdmissionWriteTimeout(
+                policy("events", "bus.copy.admission_write_timeout", str)
+            ) from error
+        return inserted, consumer_ids
 
     async def append_in_transaction(self, event: Event) -> tuple[str, ...]:
         """Append an event while the caller owns the shared DB transaction.
@@ -677,6 +690,32 @@ class EventBus:
                 "SELECT 1 FROM event_log WHERE id = ?", (event_id,)
             )
             return await cursor.fetchone() is not None
+
+    async def _durable_event_matches(self, event: Event) -> bool:
+        event_content = json.dumps(
+            event.content, default=str, allow_nan=False, ensure_ascii=False
+        )
+        async with self._db.lock:
+            cursor = await self._db.conn.execute(
+                "SELECT content, source, type, correlation_id "
+                "FROM event_log WHERE id = ?",
+                (event.id,),
+            )
+            row = await cursor.fetchone()
+        if row is None:
+            return False
+        if (
+            row["content"] != event_content
+            or row["source"] != event.source.value
+            or row["type"] != event.type.value
+            or row["correlation_id"] != event.correlation_id
+        ):
+            raise ValueError(
+                policy(
+                    "events", "bus.templates.append_in_transaction_text_2", str
+                ).format(p0=event.id)
+            )
+        return True
 
     async def announce_committed(self, event: Event) -> None:
         """Broadcast and wake consumers after an external transaction commits."""

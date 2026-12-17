@@ -1,5 +1,6 @@
 import asyncio
 import hashlib
+import inspect
 import json
 import logging
 import os
@@ -456,6 +457,10 @@ class DatabaseLockTimeout(TimeoutError):
 class DatabaseOperationTimeout(TimeoutError):
     """A database operation timed out; verify durable receipts before replay."""
 
+    def __init__(self, operation: Literal["begin", "commit", "rollback"]) -> None:
+        self.operation = operation
+        super().__init__(f"DB {operation} timed out")
+
 
 DATABASE_ERRORS = (
     sqlite3.Error,
@@ -471,9 +476,10 @@ class DatabaseLock(asyncio.Lock):
     def __init__(self) -> None:
         super().__init__()
         self.owner = "unknown"
+        self.site = "unknown"
         self.acquired_at = 0.0
 
-    async def acquire(self) -> Literal[True]:
+    async def acquire(self, *, site: str | None = None) -> Literal[True]:
         started = monotonic()
         await super().acquire()
         task = asyncio.current_task()
@@ -481,21 +487,38 @@ class DatabaseLock(asyncio.Lock):
             f"{task.get_name()}:{getattr(task.get_coro(), '__qualname__', 'unknown')}"
             if task else "unknown"
         )
+        self.site = site or "unknown"
         self.acquired_at = monotonic()
         if self.acquired_at - started >= 1:
             logging.getLogger(__name__).warning(
-                "DB lock waited %.2fs; owner=%s", self.acquired_at - started, self.owner
+                "DB lock waited %.2fs; owner=%s; site=%s",
+                self.acquired_at - started,
+                self.owner,
+                self.site,
             )
         return True
+
+    async def __aenter__(self) -> None:
+        frame = inspect.currentframe()
+        caller = frame.f_back if frame is not None else None
+        site = (
+            f"{caller.f_code.co_filename}:{caller.f_code.co_qualname}"
+            if caller is not None else "unknown"
+        )
+        await self.acquire(site=site)
 
     def release(self) -> None:
         held = monotonic() - self.acquired_at
         if self.locked() and held >= 1:
             logging.getLogger(__name__).warning(
-                "DB lock held %.2fs; owner=%s", held, self.owner
+                "DB lock held %.2fs; owner=%s; site=%s",
+                held,
+                self.owner,
+                self.site,
             )
         super().release()
         self.owner = "unknown"
+        self.site = "unknown"
 
 
 def resolve_postgres_url() -> str | None:
@@ -584,14 +607,20 @@ class Database:
 
     @asynccontextmanager
     async def transaction(
-        self, *, write: bool = False,
+        self,
+        *,
+        write: bool = False,
+        label: str = "Database.transaction",
     ) -> AsyncGenerator[Connection, None]:
         """Run one bounded local transaction under the shared DB lock."""
         if self.in_transaction:
             raise RuntimeError("不允许嵌套 Database.transaction()")
         try:
             async with asyncio.timeout(self.lock_timeout):
-                await self.lock.acquire()
+                if isinstance(self.lock, DatabaseLock):
+                    await self.lock.acquire(site=f"transaction:{label}")
+                else:
+                    await self.lock.acquire()
         except TimeoutError as error:
             owner = (
                 self.lock.owner if isinstance(self.lock, DatabaseLock) else "unknown"
@@ -618,21 +647,21 @@ class Database:
                         self.conn.execute(statement), timeout=self.operation_timeout
                     )
                 except TimeoutError as error:
-                    raise DatabaseOperationTimeout("DB begin timed out") from error
+                    raise DatabaseOperationTimeout("begin") from error
                 yield self.conn
                 try:
                     await asyncio.wait_for(
                         self.conn.commit(), timeout=self.operation_timeout
                     )
                 except TimeoutError as error:
-                    raise DatabaseOperationTimeout("DB commit timed out") from error
+                    raise DatabaseOperationTimeout("commit") from error
             except BaseException:
                 try:
                     await asyncio.wait_for(
                         self.conn.rollback(), timeout=self.operation_timeout
                     )
                 except TimeoutError as error:
-                    raise DatabaseOperationTimeout("DB rollback timed out") from error
+                    raise DatabaseOperationTimeout("rollback") from error
                 raise
         finally:
             self._transaction_state.reset(marker)

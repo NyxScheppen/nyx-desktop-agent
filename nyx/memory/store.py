@@ -1528,64 +1528,84 @@ class MemoryStore:
     ) -> dict[str, KeywordSearchHit]:
         if not tokens or limit <= 0:
             return {}
+        tokens = list(dict.fromkeys(tokens))
+        if allowed_ids is not None and not allowed_ids:
+            return {}
+
+        hit_columns: list[str] = []
+        hit_parameters: list[str] = []
+        matching_terms: list[str] = []
+        matching_parameters: list[str] = []
+        for index, token in enumerate(tokens):
+            pattern = f"%{_escape_like(token)}%"
+            hit_columns.extend((
+                f"summary LIKE ? ESCAPE '\\' AS summary_hit_{index}",
+                f"content LIKE ? ESCAPE '\\' AS content_hit_{index}",
+            ))
+            hit_parameters.extend((pattern, pattern))
+            matching_terms.append(
+                "(summary LIKE ? ESCAPE '\\' OR content LIKE ? ESCAPE '\\')"
+            )
+            matching_parameters.extend((pattern, pattern))
+
+        where = ["(" + " OR ".join(matching_terms) + ")"]
+        parameters: list[str | int] = [*hit_parameters, *matching_parameters]
+        if required_topic is not None:
+            where.append(
+                "EXISTS (SELECT 1 FROM json_each(memory.topics) "
+                "WHERE json_each.value = ?)"
+            )
+            parameters.append(required_topic)
+        if kind is not None:
+            where.append("kind = ?")
+            parameters.append(kind.value)
+        if allowed_ids is not None:
+            ordered_ids = sorted(allowed_ids)
+            where.append("id IN (" + ", ".join("?" for _ in ordered_ids) + ")")
+            parameters.extend(ordered_ids)
+
+        token_scores = [
+            f"CASE WHEN (summary_hit_{i} OR content_hit_{i}) THEN 1 ELSE 0 END"
+            for i in range(len(tokens))
+        ]
+        summary_scores = [
+            f"CASE WHEN summary_hit_{i} THEN 1 ELSE 0 END"
+            for i in range(len(tokens))
+        ]
+        content_scores = [
+            f"CASE WHEN content_hit_{i} THEN 1 ELSE 0 END"
+            for i in range(len(tokens))
+        ]
+        order_by = ", ".join((
+            "(" + " + ".join(token_scores) + ") DESC",
+            "(" + " + ".join(summary_scores) + ") DESC",
+            "(" + " + ".join(content_scores) + ") DESC",
+            "freshness DESC",
+            "created_at DESC",
+            "id ASC",
+        ))
+        sql = (
+            "WITH candidates AS ("
+            "SELECT id, freshness, created_at, " + ", ".join(hit_columns) +
+            " FROM memory WHERE " + " AND ".join(where) + ") "
+            "SELECT * FROM candidates ORDER BY " + order_by + " LIMIT ?"
+        )
+        parameters.append(limit)
+        async with self._operation():
+            cursor = await self._db.conn.execute(sql, tuple(parameters))
+            rows = await cursor.fetchall()
 
         hits: dict[str, KeywordSearchHit] = {}
-        freshness: dict[str, float] = {}
-        created_at: dict[str, float] = {}
-        async with self._operation():
-            for token in tokens:
-                pattern = f"%{_escape_like(token)}%"
-                topic_clause = (
-                    " AND EXISTS (SELECT 1 FROM json_each(memory.topics) "
-                    "WHERE json_each.value = ?)"
-                    if required_topic is not None
-                    else ""
-                )
-                params: tuple[str, ...] = (pattern, pattern, pattern, pattern)
-                if required_topic is not None:
-                    params = (*params, required_topic)
-                kind_clause = " AND kind = ?" if kind is not None else ""
-                if kind is not None:
-                    params = (*params, kind.value)
-                cursor = await self._db.conn.execute(
-                    "SELECT id, freshness, created_at, "
-                    "summary LIKE ? ESCAPE '\\' AS summary_hit, "
-                    "content LIKE ? ESCAPE '\\' AS content_hit "
-                    "FROM memory "
-                    "WHERE (summary LIKE ? ESCAPE '\\' "
-                    "OR content LIKE ? ESCAPE '\\')"
-                    f"{topic_clause}{kind_clause}",
-                    params,
-                )
-                rows = await cursor.fetchall()
-                for row in rows:
-                    memory_id = row["id"]
-                    if allowed_ids is not None and memory_id not in allowed_ids:
-                        continue
-                    hit = hits.setdefault(
-                        memory_id,
-                        KeywordSearchHit(memory_id, [], []),
-                    )
-                    freshness[memory_id] = row["freshness"]
-                    created_at[memory_id] = row["created_at"]
-                    if row["summary_hit"] and token not in hit.summary_tokens:
-                        hit.summary_tokens.append(token)
-                    if row["content_hit"] and token not in hit.content_tokens:
-                        hit.content_tokens.append(token)
-
-        sorted_hits = sorted(
-            hits.values(),
-            key=lambda hit: (
-                -len(set(hit.summary_tokens) | set(hit.content_tokens)),
-                -len(hit.summary_tokens),
-                -len(hit.content_tokens),
-                -freshness[hit.memory_id],
-                -created_at[hit.memory_id],
-                hit.memory_id,
-            ),
-        )
-        return {hit.memory_id: hit for hit in sorted_hits[:limit]}
-
+        for row in rows:
+            memory_id = row["id"]
+            hit = KeywordSearchHit(memory_id, [], [])
+            for index, token in enumerate(tokens):
+                if row[f"summary_hit_{index}"]:
+                    hit.summary_tokens.append(token)
+                if row[f"content_hit_{index}"]:
+                    hit.content_tokens.append(token)
+            hits[memory_id] = hit
+        return hits
     async def list_edges(
         self,
         kind: MemoryEdgeKind | None = None,

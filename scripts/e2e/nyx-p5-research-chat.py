@@ -1,6 +1,7 @@
 """Exercise research questions, scope retry, and concurrent chat."""
 
 import asyncio
+import hashlib
 import json
 import time
 from collections.abc import Awaitable, Callable
@@ -12,6 +13,7 @@ from uuid import uuid4
 import httpx
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage
+from openai import PermissionDeniedError
 
 from nyx.activity.lifecycle import goal_met
 from nyx.activity.store import ActivityStore
@@ -42,9 +44,23 @@ class Model:
         self.background_held = asyncio.Event()
         self.release_background = asyncio.Event()
         self.replies: list[str] = []
+        self.fail_provider_request = False
 
     async def ainvoke(self, messages: list[Any], **_kwargs: Any) -> AIMessage:
         output_type, correlation = self.call.get()
+        if output_type == "exploration_scope" and self.fail_provider_request:
+            request = httpx.Request(
+                "POST", "https://provider.example/v1/chat/completions"
+            )
+            response = httpx.Response(403, request=request)
+            raise PermissionDeniedError(
+                "Error code: 403 - Insufficient account balance",
+                response=response,
+                body={
+                    "code": "INSUFFICIENT_BALANCE",
+                    "message": "Insufficient account balance",
+                },
+            )
         if output_type == "exploration_scope":
             data = await self.scope_decision(messages)
         elif output_type == "exploration_user_answer_assessment":
@@ -78,6 +94,26 @@ class Model:
 
     async def scope_decision(self, messages: list[Any]) -> dict[str, str]:
         question = json.loads(messages[-1].content)["question"]
+        if "德里赫特" in question:
+            data = json.loads(messages[-1].content)
+            assert data["knowledge_memory"] == {"facts": [], "chunks": []}
+            related = [
+                item
+                for item in data["previous_clarifications"]
+                if item.get("relevance") == "same_entity"
+            ]
+            assert len(related) == 1, data["previous_clarifications"]
+            assert "德里赫特" in related[0]["answer"]
+            assert "莱恩哈特" not in related[0]["answer"]
+            assert "地名" not in related[0]["answer"]
+            return {
+                "decision": "ask_user",
+                "reason": "人物身份已有作者答复，只缺少与身世线的关系",
+                "question": (
+                    "德里赫特与尼克斯从北方小镇求学、瘟疫后成为旅行医生的经历"
+                    "有什么关系？"
+                ),
+            }
         if question == "并发研究测试":
             self.research_started.set()
             await self.release_research.wait()
@@ -205,13 +241,23 @@ async def main() -> None:
     try:
         outbox = TransportOutbox(app.database, "onebot")
         await outbox.initialize()
-        async def start(question: str) -> str:
+        async def start(
+            question: str,
+            *,
+            parent_long_term_id: str | None = None,
+            topic: str | None = None,
+        ) -> str:
+            research_scope = {"interest": "文学", "topic": topic or question}
+            progress: dict[str, Any] = {
+                "intent": question,
+                "research_scope": research_scope,
+                "exploration": {"initial_question": question},
+            }
+            if parent_long_term_id is not None:
+                progress["parent_long_term_id"] = parent_long_term_id
             activity = Activity(
                 str(uuid4()), ActivityType.FREE_EXPLORATION, "test",
-                ActivityStatus.RUNNING, {
-                    "intent": question,
-                    "research_scope": {"interest": "文学", "topic": question},
-                }, time.time(),
+                ActivityStatus.RUNNING, progress, time.time(),
             )
             await store.insert(activity)
             await app.activity._execute(activity)  # pyright: ignore[reportPrivateUsage]
@@ -393,6 +439,60 @@ async def main() -> None:
                 "distinct gaps stay separate"
             )
 
+        fiction_parent = str(uuid4())
+        for old_question, answered_question, old_answer, old_parent in (
+            (
+                "尼克斯大学时期有哪些朋友？",
+                "关于《验收小说》，尼克斯大学时期有哪些朋友？",
+                "有一个毒舌的男生德里赫特，一个贵族小姐莉莉丝。",
+                fiction_parent,
+            ),
+            (
+                "《另一部作品》里的德里赫特是谁？",
+                "关于《另一部作品》，德里赫特是谁？",
+                "德里赫特是一个地名。",
+                str(uuid4()),
+            ),
+            (
+                "尼克斯旅行时认识了谁？",
+                "关于《验收小说》，尼克斯旅行时认识了谁？",
+                "莱恩哈特是旅行医生的老师。",
+                fiction_parent,
+            ),
+        ):
+            old_id = f"research:activity:{uuid4()}"
+            await research.store.save("research_run", {
+                "id": old_id,
+                "origin": "desire",
+                "correlation_id": old_parent,
+                "status": "failed",
+                "created_at": time.time(),
+                "question": old_question,
+                "activity": {"progress": {
+                    "parent_long_term_id": old_parent,
+                    "exploration": {"actions": [{
+                        "name": "user_answer",
+                    "question": answered_question,
+                        "text": old_answer,
+                    }]},
+                }},
+            })
+        character_run = await start(
+            "确认《验收小说》里德里赫特与尼克斯身世线的关系。",
+            parent_long_term_id=fiction_parent,
+            topic="德里赫特",
+        )
+        character_record = await research.store.get("research_run", character_run)
+        assert character_record and character_record["status"] == "waiting_user"
+        character_checkpoint = character_record["activity"]["progress"]["exploration"]
+        assert [action["name"] for action in character_checkpoint["actions"]] == [
+            "select_topic", "ask_user",
+        ]
+        assert "人物" not in character_checkpoint["waiting_question"]
+        assert "地名" not in character_checkpoint["waiting_question"]
+        assert "经历有什么关系" in character_checkpoint["waiting_question"]
+        print("PASS related author facts narrow the next question before retrieval")
+
         def short_scope(system: str, key: str, expected: Any) -> Any:
             if (system, key) == ("research", "engine.scope_attempt_seconds"):
                 return 0.2
@@ -505,10 +605,71 @@ async def main() -> None:
                 if expected == "exhausted":
                     assert row["result"]["unresolved_questions"]
                     assert not goal_met({"action": "explore"}, row["result"])
+                    reflection_id = (
+                        "behavior:"
+                        + hashlib.sha256(run_id.encode()).hexdigest()
+                    )
+                    reflection = await research.store.get(
+                        "behavior_reflection", reflection_id
+                    )
+                    assert reflection and reflection["evidence"][
+                        "result_raw"
+                    ]["outcome"] == "exhausted"
             print(
                 "PASS unknown stays unresolved; concrete answer resolves research "
                 "even after the search budget is exhausted"
             )
+
+        model.fail_provider_request = True
+        try:
+            provider_failure = await start("余额不足服务错误验收")
+        finally:
+            model.fail_provider_request = False
+        provider_record = await research.store.get("research_run", provider_failure)
+        assert (
+            provider_record
+            and provider_record["status"] == "paused"
+            and not provider_record.get("settled")
+        )
+        provider_reflection_id = (
+            "behavior:"
+            + hashlib.sha256(provider_failure.encode()).hexdigest()
+        )
+        assert await research.store.get(
+            "behavior_reflection", provider_reflection_id
+        ) is None
+        print("PASS provider errors pause without creating behavior lessons")
+
+        legacy_reflection_id = f"behavior:legacy-provider:{uuid4()}"
+        await research.store.save("behavior_reflection", {
+            "id": legacy_reflection_id,
+            "status": "queued",
+            "created_at": time.time(),
+            "correlation_id": legacy_reflection_id,
+            "target_skill": "discussion",
+            "skill_update_status": "pending",
+            "evidence": {
+                "trigger_type": "research_outcome",
+                "result_raw": {
+                    "outcome": "failed",
+                    "error": "Error code: 403 INSUFFICIENT_BALANCE",
+                },
+            },
+            "logs": [],
+        })
+        await app.behavior.apply_event(
+            internal_event(
+                EventType.BEHAVIOR_REFLECTION,
+                {"reflection_id": legacy_reflection_id},
+                legacy_reflection_id,
+            ),
+            app.memory,
+        )
+        legacy_reflection = await research.store.get(
+            "behavior_reflection", legacy_reflection_id
+        )
+        assert legacy_reflection and legacy_reflection["status"] == "skipped"
+        print("PASS legacy provider reflections are skipped without model calls")
 
         blocker = asyncio.create_task(research.llm.complete(
             [], module="behavior", output_type="reflection",

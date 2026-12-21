@@ -14,9 +14,10 @@ from pathlib import Path
 from typing import Any, Protocol, TypedDict, cast
 from urllib.parse import urlparse
 
+from httpx import TransportError
 from langgraph.errors import NodeCancelledError
 from langgraph.graph import END, StateGraph
-from openai import APITimeoutError
+from openai import APIError, APITimeoutError
 
 from nyx.config import ExplorationConfig
 from nyx.db import DATABASE_ERRORS
@@ -36,6 +37,9 @@ _MAX_SECONDS = policy("research", "engine._MAX_SECONDS", float)
 _MAX_TOKENS = policy("research", "engine._MAX_TOKENS", int)
 _DECISION_RETRIES = policy("research", "engine._DECISION_RETRIES", int)
 _SOURCE_TEXT_MAX_CHARS = policy("research", "engine._SOURCE_TEXT_MAX_CHARS", int)
+_PROVIDER_ERROR_MARKERS = policy(
+    "research", "engine.provider_error_markers", list[str]
+)
 _LOGGER = logging.getLogger(__name__)
 
 
@@ -170,8 +174,15 @@ class ResearchEngine:
             # The service reloads the durable checkpoint and verifies receipts.
             raise
         except Exception as error:
-            if getattr(error, "status_code", None) == policy(
-                "research", "engine.provider_pause_code", int
+            error_text = str(error).casefold()
+            provider_error = any(
+                marker.casefold() in error_text for marker in _PROVIDER_ERROR_MARKERS
+            )
+            if (
+                isinstance(error, (APIError, TransportError))
+                or getattr(error, "status_code", None)
+                == policy("research", "engine.provider_pause_code", int)
+                or provider_error
             ):
                 checkpoint["pause_reason"] = "provider"
                 await self._save_checkpoint(activity, checkpoint)
@@ -246,7 +257,9 @@ class ResearchEngine:
                     "research", "engine.autonomous_scope_instruction", str
                 )
                 context.update(
-                    knowledge_memory=checkpoint.get("knowledge_memory", {}),
+                    knowledge_memory=checkpoint.get(
+                        "knowledge_memory", {"facts": [], "chunks": []}
+                    ),
                     previous_clarifications=checkpoint.get(
                         "previous_clarifications", []
                     ),
@@ -293,8 +306,6 @@ class ResearchEngine:
                 return "summarize"
             if checkpoint["source_pending"] is not None:
                 return "source_check"
-            if checkpoint.get("autonomous") and "knowledge_memory" not in checkpoint:
-                return "recall"
             if checkpoint.get("next_action"):
                 action = checkpoint["next_action"].get("action")
                 return action if action in actions else "invalid_action"
@@ -310,6 +321,8 @@ class ResearchEngine:
                 return "summarize"
             if checkpoint.get("scope") and not checkpoint.get("scope_checked"):
                 return "scope_check"
+            if checkpoint.get("autonomous") and "knowledge_memory" not in checkpoint:
+                return "recall"
             return "decide"
 
         async def assess_user_answer(_state: ResearchState) -> ResearchState:

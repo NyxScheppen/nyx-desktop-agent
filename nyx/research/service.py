@@ -115,6 +115,15 @@ class ResearchService:
         question = activity.progress["exploration"].get(
             "initial_question"
         ) or scope.get("topic", activity.progress.get("intent", ""))
+        topic = scope.get("topic")
+        topic_key = question_key(topic) if isinstance(topic, str) else ""
+        parent_long_term_id = activity.progress.get("parent_long_term_id")
+        title_pattern = policy(
+            "research", "service.question_source_pattern", re.Pattern[str],
+        )
+        sources = {
+            question_key(title) for title in title_pattern.findall(question)
+        }
         limit = policy(
             "research", "service.parameters.run_previous_research_chars_or_items", int
         )
@@ -123,30 +132,58 @@ class ResearchService:
         for record in records:
             if record["id"] == run_id or record["origin"] != "desire":
                 continue
-            previous = record["activity"]["progress"]
-            if question_key(record["question"]) != question_key(question):
-                continue
+            previous = record.get("activity", {}).get("progress", {})
+            previous_question = str(record.get("question", ""))
+            same_question = question_key(previous_question) == question_key(question)
             checkpoint = previous.get("exploration", {})
-            for item in reversed(checkpoint.get("actions", [])):
-                if item.get("name") == "user_answer":
-                    history.append(
-                        {
-                            "topic_key": question_key(record["question"]),
-                            "topic": record["question"][:chars],
-                            "question": str(item.get("question", ""))[:chars],
-                            "answer": item["text"][:chars],
-                        }
+            actions = checkpoint.get("actions", [])
+            for item in reversed(actions):
+                if item.get("name") != "user_answer":
+                    continue
+                answered_question = str(item.get("question", ""))
+                answer = item["text"]
+                previous_sources = {
+                    question_key(title)
+                    for title in title_pattern.findall(
+                        previous_question + answered_question
                     )
-                    break
-            if record["status"] == "waiting_user" and not record.get(
-                "cancel_requested"
+                }
+                same_source = bool(sources & previous_sources) if (
+                    sources or previous_sources
+                ) else (
+                    parent_long_term_id is not None
+                    and previous.get("parent_long_term_id") == parent_long_term_id
+                )
+                related_entity = bool(topic_key) and same_source and topic_key in (
+                    question_key(previous_question + answered_question + answer)
+                )
+                if not same_question and not related_entity:
+                    continue
+                history.append(
+                    {
+                        "run_id": record["id"],
+                        "topic_key": question_key(previous_question),
+                        "topic": previous_question[:chars],
+                        "question": answered_question[:chars],
+                        "answer": answer[:chars],
+                        "relevance": (
+                            "same_question" if same_question else "same_entity"
+                        ),
+                    }
+                )
+            if (
+                same_question
+                and record["status"] == "waiting_user"
+                and not record.get("cancel_requested")
             ):
                 history.append(
                     {
+                        "run_id": record["id"],
                         "topic_key": question_key(record["question"]),
                         "topic": record["question"][:chars],
                         "question": checkpoint["waiting_question"][:chars],
                         "source": checkpoint.get("waiting_source", "")[:chars],
+                        "relevance": "same_question",
                     }
                 )
         return history[:limit]

@@ -25,6 +25,22 @@ _LOGGER = logging.getLogger(__name__)
 _SYSTEM = policy("behavior", "service._SYSTEM", str)
 
 
+def _is_service_error_reflection(record: dict[str, Any]) -> bool:
+    evidence_raw = record.get("evidence")
+    if not isinstance(evidence_raw, dict):
+        return False
+    evidence = cast(dict[str, Any], evidence_raw)
+    if evidence.get("trigger_type") != "research_outcome":
+        return False
+    result_raw = evidence.get("result_raw")
+    if not isinstance(result_raw, dict):
+        return False
+    result = cast(dict[str, Any], result_raw)
+    error = str(result.get("error", "")).casefold()
+    markers = policy("research", "engine.provider_error_markers", list[str])
+    return any(marker.casefold() in error for marker in markers)
+
+
 class BehaviorService:
     def __init__(
         self,
@@ -164,6 +180,21 @@ class BehaviorService:
                 "behavior_reflection", event.content["reflection_id"]
             )
             if record is None:
+                return
+            if record["status"] == "skipped":
+                return
+            if _is_service_error_reflection(record):
+                record.update(
+                    status="skipped",
+                    skill_update_status="service_error",
+                    skipped_reason="service_error",
+                    skipped_at=time.time(),
+                )
+                await self._progress(
+                    record,
+                    "reflection_skipped",
+                    reason="service_error",
+                )
                 return
             if record["status"] == "completed":
                 if record.get("skill_update_status") != "invalid_output" and (

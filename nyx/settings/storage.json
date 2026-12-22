@@ -6,5 +6,8 @@
     "DB_OPERATION_TIMEOUT": 3,
     "DB_FAILURE_THRESHOLD": 5,
     "DB_COOLDOWN_SECONDS": 5
+  },
+  "recovery": {
+    "probe_timeout_seconds": 10
   }
 }

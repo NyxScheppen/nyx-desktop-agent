@@ -21,6 +21,8 @@
 `39188fa4-a4c7-42eb-8b52-dec2dd84f223`，来自 CLI 上传，没有 Git commit 元数据。
 这是核对时的快照；每次发布以 Railway 实际部署详情为准。
 
+后端容器通过 `python -m nyx.hosted` 管理服务进程。启动前使用独立连接探测 PostgreSQL，数据库不可用时持续退避重试。后端异常退出后重新探测并启动。重试和停机参数读取 `nyx/settings/runtime.json`，探测超时读取 `nyx/settings/storage.json`。停止容器会取消等待并回收后端进程组。
+
 ## 2. 代码变更先完成本地验证
 
 1. 按 [开发约定](development.md) 完成调查、方案审核与最小实现；基本事实或操作方式改变时更新对应文档。

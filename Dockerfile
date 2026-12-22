@@ -39,6 +39,9 @@ RUN --mount=type=cache,id=s/ff97b9f1-33d5-4851-ad60-bbb60dd52fa3-/root/.cache/uv
 COPY deploy/railway/nyx.config.yaml ./nyx.config.yaml
 
 USER root
+ENV HOME=/home/nyx \
+    USER=nyx \
+    LOGNAME=nyx
 EXPOSE 8000
 
-CMD ["sh", "-c", "chown -R nyx:nyx /app/data && exec su -s /bin/sh nyx -c '/app/.venv/bin/python -m nyx.main'"]
+CMD ["sh", "-c", "chown -R nyx:nyx /app/data && exec setpriv --reuid=nyx --regid=nyx --init-groups /app/.venv/bin/python -m nyx.hosted"]

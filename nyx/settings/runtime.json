@@ -39,6 +39,24 @@
     "_LAUNCH_NONCE_ENV": "NYX_LAUNCH_NONCE",
     "hosted_character_failed": "托管服务的尼克斯运行时已停止"
   },
+  "hosted": {
+    "retry_initial_seconds": 2,
+    "retry_max_seconds": 60,
+    "retry_multiplier": 2,
+    "restart_reset_seconds": 300,
+    "shutdown_timeout_seconds": {
+      "$ref": "runtime:desktop.shutdown_timeout_seconds"
+    },
+    "log_level": "INFO",
+    "copy": {
+      "database_retry": "数据库探测失败（%s），%.1f 秒后重试",
+      "started": "托管后端已启动 pid=%d",
+      "restart": "托管后端异常退出 code=%d，%.1f 秒后重新探测数据库并启动",
+      "shutdown_timeout": "托管后端停止超时，强制回收 pid=%d",
+      "stopped": "托管启动器已停止",
+      "invalid_policy": "托管重试策略要求正等待时间、上限不小于初值且倍率大于 1"
+    }
+  },
   "runtime": {
     "activities_continuing_during_chat": ["browser_survey", "free_exploration"],
     "DEFAULT_REFLECT_MIN_INTERVAL": {

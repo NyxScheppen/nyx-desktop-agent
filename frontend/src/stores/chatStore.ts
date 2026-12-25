@@ -102,6 +102,7 @@ type ChatState = {
   addThink: (e: TextEvent<"think">, preloaded?: boolean) => void;
   addInitiateChat: (e: TextEvent<"initiate_chat">, preloaded?: boolean) => void;
   addReadingTurn: (e: ReadingQuestionEvent) => void;
+  markQuestionAnswered: (attemptId: string) => void;
   setDiscussionMode: (mode: boolean | null) => void;
   selectQuestion: (attemptId: string | null) => void;
   pauseQuestion: (attemptId: string) => Promise<boolean>;
@@ -512,6 +513,12 @@ export const useChatStore = create<ChatState>((set, get) => {
         ? {}
         : { messages: mergeMessages([...s.messages, message]) });
     },
+    markQuestionAnswered: (attemptId) => set((s) => ({
+      replyTargetId: s.replyTargetId === attemptId ? null : s.replyTargetId,
+      messages: s.messages.map((message) => message.attempt_id === attemptId
+        ? { ...message, question_status: "answered" }
+        : message),
+    })),
     setDiscussionMode: (mode) => set({ discussionMode: mode }),
     selectQuestion: (attemptId) => set({ replyTargetId: attemptId }),
     answerResearchQuestion: async (attemptId, answer, requestId) => {

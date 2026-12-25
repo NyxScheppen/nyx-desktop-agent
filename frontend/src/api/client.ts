@@ -292,6 +292,7 @@ export type ConversationTurn = {
   reply: string;
   reply_kind: "speak" | "ask" | null;
   annotation: ReplyAnnotation | null;
+  answered_attempt_id?: string | null;
 };
 
 export function getConversationBranches(signal?: AbortSignal): Promise<ConversationBranch[]> {

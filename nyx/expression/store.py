@@ -181,6 +181,57 @@ class ExpressionInteractionStore:
             row = await cursor.fetchone()
         return _row_to_attempt(row) if row is not None else None
 
+    async def claim_branch_reply(
+        self, reply_id: str, attempt_id: str, reply_at: float,
+    ) -> InteractionAttempt | None:
+        """Claim an explicit branch answer for a chat or initiative question.
+
+        Branch turns do not enter the main event stream, so they need a small
+        transaction-safe variant of ``claim_reply``.  An explicit branch
+        answer may arrive after its countdown, just like a late mainline
+        answer to an initiative question.
+        """
+        async with self._operation() as should_commit:
+            cursor = await self._db.conn.execute(
+                "SELECT * FROM expression_interaction_attempt WHERE id=?",
+                (attempt_id,),
+            )
+            selected = await cursor.fetchone()
+            if selected is None or selected["kind"] not in (
+                InteractionKind.CHAT_ASK.value,
+                InteractionKind.INITIATE_CHAT.value,
+            ):
+                return None
+            status = InteractionStatus(selected["status"])
+            if status not in (
+                InteractionStatus.WAITING,
+                InteractionStatus.EXPIRED,
+            ):
+                return None
+            late = status is InteractionStatus.EXPIRED or (
+                selected["paused_at"] is None
+                and selected["expires_at"] <= reply_at
+            )
+            claimed = (
+                InteractionStatus.LATE_CLAIMED if late
+                else InteractionStatus.CLAIMED
+            )
+            cursor = await self._db.conn.execute(
+                "UPDATE expression_interaction_attempt SET status=?, "
+                "answer_event_id=? WHERE id=? AND status=?",
+                (claimed.value, reply_id, attempt_id, status.value),
+            )
+            if cursor.rowcount != 1:
+                return None
+            if should_commit:
+                await self._db.conn.commit()
+            cursor = await self._db.conn.execute(
+                "SELECT * FROM expression_interaction_attempt WHERE id=?",
+                (attempt_id,),
+            )
+            row = await cursor.fetchone()
+        return _row_to_attempt(row) if row is not None else None
+
     async def initiative_reply_candidates(
         self, reply_at: float
     ) -> list[InteractionAttempt]:

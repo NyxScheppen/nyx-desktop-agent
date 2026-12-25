@@ -570,6 +570,7 @@ def build_app(
             app.database,
             app.expression.read_branch_terminal,
             app.expression.generate_branch_reply,
+            app.expression.answer_branch_question,
         )
 
     def chat_photos() -> ChatPhotos:

@@ -773,6 +773,38 @@ class ExpressionFacade:
         )
         return output.content
 
+    async def answer_branch_question(
+        self, question_id: str, reply_id: str, reply_at: float,
+    ) -> str | None:
+        """Close a chat or initiative wait answered by a branch turn.
+
+        The caller runs inside the branch turn transaction.  A branch has no
+        mainline user event to hand to ``answer_waiting``, so the interaction
+        store records the stable branch turn ID as the answer reference.
+        """
+        store = self._interaction_store
+        if store is None:
+            return None
+        question = await self._bus.get_event(question_id)
+        if question is None or question.type is not EventType.ASK:
+            return None
+        attempt_id = question.content.get("attempt_id")
+        if not isinstance(attempt_id, str):
+            return None
+        attempt = await store.claim_branch_reply(reply_id, attempt_id, reply_at)
+        if attempt is None:
+            return None
+        if (
+            attempt.kind is InteractionKind.INITIATE_CHAT
+            and attempt.status is InteractionStatus.LATE_CLAIMED
+        ):
+            await self._desire.await_late_reply_in_transaction(attempt.source_id)
+        if not await store.finish_answer(attempt.id, reply_id):
+            raise RuntimeError(
+                policy("expression", "facade.copy.commit_attempt_events_text", str)
+            )
+        return attempt.id
+
     async def _initiative_history(
         self, attempt: InteractionAttempt
     ) -> tuple[InteractionAttempt, list[dict[str, str | list[str]]]]:

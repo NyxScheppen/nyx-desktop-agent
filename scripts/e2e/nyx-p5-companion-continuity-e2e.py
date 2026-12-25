@@ -23,7 +23,13 @@ sys.path.insert(0, str(ROOT))
 
 from nyx.app_context import _App  # noqa: E402
 from nyx.config import load_config  # noqa: E402
-from nyx.enums import EventType, Source, TickType  # noqa: E402
+from nyx.enums import (  # noqa: E402
+    EventType,
+    InteractionKind,
+    InteractionStatus,
+    Source,
+    TickType,
+)
 from nyx.events.event import SECONDS_PER_DAY  # noqa: E402
 from nyx.initiative import Topic  # noqa: E402
 from nyx.llm.client import LlmClient  # noqa: E402
@@ -533,6 +539,66 @@ async def trajectory(
                 and "可可" not in current.content["content"]
             ), current
             report(stage, main=current.id, branch=changed["id"], nested=nested["id"])
+
+            stage = "day7_branch_answers_expired_question"
+            store = app.expression._interaction_store
+            assert store is not None
+            attempt_id = await app.expression.register_question(
+                "你现在方便回答这个问题吗？",
+                InteractionKind.CHAT_ASK,
+                "branch-question",
+                first_input,
+            )
+            question_events = await app.bus.list_events(
+                correlation_id=first_input, event_type=EventType.ASK,
+            )
+            assert question_events
+            question_id = question_events[-1].id
+            async with app.database.transaction() as conn:
+                await conn.execute(
+                    "UPDATE expression_interaction_attempt SET status=?, expires_at=? "
+                    "WHERE id=?",
+                    (InteractionStatus.EXPIRED.value, clock.time() - 1, attempt_id),
+                )
+            expired_branch_id = str(uuid4())
+            expired_branch = await api(
+                client,
+                "POST",
+                "/chat/branches",
+                json={
+                    "request_id": expired_branch_id,
+                    "cut_turn_id": question_id,
+                },
+            )
+            expired_reply_id = str(uuid4())
+            expired_reply = await branch_reply(
+                client,
+                expired_branch["id"],
+                expired_branch["head_turn_id"],
+                "我现在可以回答了。",
+                request_id=expired_reply_id,
+            )
+            expired_retry = await branch_reply(
+                client,
+                expired_branch["id"],
+                expired_branch["head_turn_id"],
+                "我现在可以回答了。",
+                request_id=expired_reply_id,
+            )
+            answered = await store.get(attempt_id)
+            assert (
+                expired_reply["answered_attempt_id"] == attempt_id
+                and expired_retry["answered_attempt_id"] == attempt_id
+                and answered is not None
+                and answered.status is InteractionStatus.ANSWERED
+                and answered.answer_event_id == expired_reply["id"]
+            ), (expired_reply, answered)
+            report(
+                stage,
+                branch=expired_branch["id"],
+                question=question_id,
+                attempt=attempt_id,
+            )
     except BaseException:
         print(json.dumps({"stage": stage, "status": "FAIL"}), flush=True)
         raise

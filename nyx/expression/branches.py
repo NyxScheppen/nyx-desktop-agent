@@ -54,6 +54,7 @@ class BranchTurn:
     previous_turn_id: str | None = None
     reply_kind: str | None = None
     annotation: ReplyAnnotation | None = None
+    answered_attempt_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -75,11 +76,15 @@ class Branches:
         generate: Callable[
             [list[LlmMessage], list[BranchEvidence], str], Awaitable[str]
         ],
+        answer_question: Callable[
+            [str, str, float], Awaitable[str | None]
+        ] | None = None,
     ) -> None:
         self.db = db
         self.photos = ChatPhotos(db)
         self.read_terminal = read_terminal
         self.generate = generate
+        self.answer_question = answer_question
 
     async def list_branches(self) -> list[ConversationBranch]:
         async with self.db.lock:
@@ -191,7 +196,10 @@ class Branches:
                 branch_id, expected_head, item, annotation, digest,
             )
             if existing is not None:
-                return existing
+                return replace(
+                    existing,
+                    answered_attempt_id=await self._answered_attempt_id(existing.id),
+                )
             if (await self._get(branch_id)).head_turn_id != expected_head:
                 raise BranchConflict(branch_id)
             history = await self._turns(branch_id)
@@ -252,12 +260,26 @@ class Branches:
                 )
                 if existing is None:
                     raise BranchConflict(branch_id)
-                return existing
+                return replace(
+                    existing,
+                    answered_attempt_id=await self._answered_attempt_id(existing.id),
+                )
             if photo is not None and visual is not None:
                 if await self.photos.digest(identity) is not None:
                     raise BranchConflict(identity)
                 await self.photos.insert(visual, photo, main=False)
             await self._insert(branch_id, turn)
+            if (
+                self.answer_question is not None
+                and history
+                and history[0].reply_kind == "ask"
+            ):
+                turn = replace(
+                    turn,
+                    answered_attempt_id=await self.answer_question(
+                        history[0].id, identity, turn.timestamp,
+                    ),
+                )
         return turn
 
     async def _main_turns(
@@ -364,6 +386,15 @@ class Branches:
         )
         row = await cursor.fetchone()
         return None if row is None else self._turn(row)
+
+    async def _answered_attempt_id(self, reply_id: str) -> str | None:
+        cursor = await self.db.conn.execute(
+            "SELECT id FROM expression_interaction_attempt "
+            "WHERE answer_event_id=? LIMIT 1",
+            (reply_id,),
+        )
+        row = await cursor.fetchone()
+        return None if row is None else str(row["id"])
 
     async def _retry(
         self,

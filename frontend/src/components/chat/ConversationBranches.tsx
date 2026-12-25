@@ -63,6 +63,7 @@ export default function ConversationBranches({ messages, now, onOpenBook, mobile
   const editField = useRef<HTMLTextAreaElement>(null);
   const nameField = useRef<HTMLInputElement>(null);
   const sendingMain = useChatStore((store) => store.isSending);
+  const markQuestionAnswered = useChatStore((store) => store.markQuestionAnswered);
   const visible = useMemo(() => selected === null ? messages : branchMessages(turns, selected), [selected, messages, turns]);
   const replyTargets = useMemo(() => {
     const users = new Set(visible.filter((item) => item.role === "user").map((item) => item.id));
@@ -151,6 +152,7 @@ export default function ConversationBranches({ messages, now, onOpenBook, mobile
     if (!current()) return;
     setTurns((old) => [...old.filter((item) => item.id !== turn.id), turn]);
     setHead(turn.id);
+    if (turn.answered_attempt_id) markQuestionAnswered(turn.answered_attempt_id);
     if (note) {
       setAnnotation((value) => value?.reply_event_id === note.reply_event_id &&
         value.quote === note.quote && value.comment.trim() === text ? null : value);
